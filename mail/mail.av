@@ -1,0 +1,163 @@
+// Mail value type (with header-injection protection), MailerPort, and MemoryMailer.
+
+import std.sync
+
+pub struct MailError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn has_crlf(s: String): Bool {
+  for i in 0..s.size {
+    if s[i] == 13 || s[i] == 10 {
+      return true
+    }
+  }
+  false
+}
+
+pub const class Mail {
+  pub from: String
+  pub to: Array(String)
+  pub subject: String
+  pub text: String
+  pub html: String?
+  pub reply_to: String?
+
+  fn initialize(self.from, self.to, self.subject, self.text, self.html, self.reply_to) {
+  }
+
+  pub fn self.build(
+    from: String,
+    to: Array(String),
+    subject: String,
+    text: String,
+    html: String? = nil,
+    reply_to: String? = nil
+  ): Mail | MailError {
+    if from.strip().size == 0 {
+      return MailError { msg: "mail 'from' cannot be empty" }
+    }
+    if has_crlf(from) {
+      return MailError { msg: "mail 'from' cannot contain CR or LF" }
+    }
+    if to.size == 0 {
+      return MailError { msg: "mail 'to' cannot be empty" }
+    }
+    to_copy: Array(String) = []
+    for addr in to {
+      if addr.strip().size == 0 {
+        return MailError { msg: "mail recipient cannot be empty" }
+      }
+      if has_crlf(addr) {
+        return MailError { msg: "mail recipient cannot contain CR or LF" }
+      }
+      to_copy.push(addr)
+    }
+    if subject.strip().size == 0 {
+      return MailError { msg: "mail 'subject' cannot be empty" }
+    }
+    if has_crlf(subject) {
+      return MailError { msg: "mail 'subject' cannot contain CR or LF" }
+    }
+    if rt = reply_to {
+      if has_crlf(rt) {
+        return MailError { msg: "mail 'reply_to' cannot contain CR or LF" }
+      }
+    }
+    Mail.new(from, to_copy, subject, text, html, reply_to)
+  }
+}
+
+pub const class MailerPort {
+  pub send_fn: fn(Mail): Void | MailError
+
+  pub fn initialize(self.send_fn) {
+  }
+
+  pub fn send(mail: Mail): Void | MailError {
+    return (self.send_fn)(mail)
+  }
+}
+
+struct StoredMail {
+  pub from: String
+  pub to_joined: String
+  pub subject: String
+  pub text: String
+  pub html: String?
+  pub reply_to: String?
+}
+
+fn join_recipients(to: Array(String)): String {
+  buf = Buf.new()
+  for i, a in to {
+    if i > 0 { buf.push_byte(44) }
+    buf.push_str(a)
+  }
+  buf.to_s()
+}
+
+class MailState {
+  pub items: Array(StoredMail) = []
+
+  pub fn initialize {
+  }
+}
+
+pub const class MemoryMailer {
+  state: sync.Mutex(MailState)
+
+  pub fn self.create_new: MemoryMailer {
+    MemoryMailer.new(sync.Mutex(MailState).new(MailState.new()))
+  }
+
+  fn initialize(self.state) {
+  }
+
+  pub fn send(mail: Mail): Void | MailError {
+    sm = StoredMail {
+      from: mail.from,
+      to_joined: join_recipients(mail.to),
+      subject: mail.subject,
+      text: mail.text,
+      html: mail.html,
+      reply_to: mail.reply_to,
+    }
+    self.state.with (st) {
+      st.items.push(sm)
+    }
+    return
+  }
+
+  pub fn count: Int {
+    self.state.with (st): Int { st.items.size }
+  }
+
+  pub fn get_at(idx: Int): Mail? {
+    found = self.state.with (st): StoredMail? {
+      if idx >= 0 && idx < st.items.size {
+        return st.items[idx]
+      }
+      nil
+    }
+    if sm = found {
+      return Mail.new(sm.from, sm.to_joined.split(","), sm.subject, sm.text, sm.html, sm.reply_to)
+    }
+    nil
+  }
+
+  pub fn clear {
+    self.state.with (st) {
+      st.items.clear()
+    }
+  }
+
+  pub fn to_port: MailerPort {
+    m = self
+    MailerPort.new((mail: Mail): Void | MailError { return m.send(mail) })
+  }
+}

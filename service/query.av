@@ -1,0 +1,293 @@
+// Two-stage lazy Query parser and schema-typed filter coercion for Alumna.
+// Supports $limit, $skip, $sort, $select, and operators:
+// $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin (with `:name` enum shorthand).
+
+import core.types { AnyData }
+import schema.schema { FieldType, Schema }
+import service.error { ServiceError }
+import std.digest
+import std.time
+
+pub enum QueryOp {
+  eq
+  ne
+  gt
+  gte
+  lt
+  lte
+  in_op
+  nin
+
+  pub fn to_s: String {
+    switch self {
+      case eq { "$eq" }
+      case ne { "$ne" }
+      case gt { "$gt" }
+      case gte { "$gte" }
+      case lt { "$lt" }
+      case lte { "$lte" }
+      case in_op { "$in" }
+      case nin { "$nin" }
+    }
+  }
+}
+
+pub struct RawCondition {
+  pub op: QueryOp
+  pub raw: String
+}
+
+pub struct TypedCondition {
+  pub op: QueryOp
+  pub val: AnyData
+}
+
+pub struct SortKey {
+  pub field: String
+  pub dir: Int
+}
+
+struct ParsedKey {
+  pub field: String
+  pub op: QueryOp
+}
+
+fn parse_bracket_op(raw_key: String): ParsedKey {
+  open = -1
+  for i in 0..raw_key.size {
+    if raw_key[i] == 91 {
+      open = i
+      break
+    }
+  }
+  if open > 0 && raw_key[raw_key.size - 1] == 93 {
+    field = raw_key[..open]
+    op_str = raw_key[(open + 1)..(raw_key.size - 1)]
+    if op_str == "$eq" { return ParsedKey { field: field, op: :eq } }
+    if op_str == "$ne" { return ParsedKey { field: field, op: :ne } }
+    if op_str == "$gt" { return ParsedKey { field: field, op: :gt } }
+    if op_str == "$gte" { return ParsedKey { field: field, op: :gte } }
+    if op_str == "$lt" { return ParsedKey { field: field, op: :lt } }
+    if op_str == "$lte" { return ParsedKey { field: field, op: :lte } }
+    if op_str == "$in" { return ParsedKey { field: field, op: :in_op } }
+    if op_str == "$nin" { return ParsedKey { field: field, op: :nin } }
+  }
+  ParsedKey { field: raw_key, op: :eq }
+}
+
+fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
+  switch kind {
+    case int_t {
+      if n = raw.to_i() {
+        return n
+      }
+      return ServiceError.bad_request("invalid integer value '${raw}'")
+    }
+    case float_t {
+      if f = raw.to_f() {
+        return f
+      }
+      return ServiceError.bad_request("invalid float value '${raw}'")
+    }
+    case bool_t {
+      if raw == "true" { return true }
+      if raw == "false" { return false }
+      return ServiceError.bad_request("invalid boolean value '${raw}'")
+    }
+    case time_t {
+      if tm = time.Time.parse_iso(raw) {
+        return tm
+      }
+      return ServiceError.bad_request("invalid timestamp value '${raw}'")
+    }
+    else {
+      return raw
+    }
+  }
+}
+
+pub class Query {
+  pub filters: Hash(String, Array(RawCondition)) = Hash(String, Array(RawCondition)).new()
+  pub limit: Int? = nil
+  pub skip: Int? = nil
+  pub sort: Array(SortKey) = []
+  pub select: Array(String) = []
+  pub parse_error: ServiceError? = nil
+
+  pub fn initialize {
+  }
+
+  pub fn self.parse(entries: Array((String, String))): Query {
+    q = Query.new()
+    for (k, v) in entries {
+      if k == "$limit" {
+        if n = v.to_i() {
+          if n < 0 {
+            if _ = q.parse_error { } else {
+              q.parse_error = ServiceError.bad_request("$limit must be non-negative")
+            }
+          } else {
+            q.limit = n
+          }
+        } else {
+          if _ = q.parse_error { } else {
+            q.parse_error = ServiceError.bad_request("invalid $limit: '${v}'")
+          }
+        }
+      } else if k == "$skip" {
+        if n = v.to_i() {
+          if n < 0 {
+            if _ = q.parse_error { } else {
+              q.parse_error = ServiceError.bad_request("$skip must be non-negative")
+            }
+          } else {
+            q.skip = n
+          }
+        } else {
+          if _ = q.parse_error { } else {
+            q.parse_error = ServiceError.bad_request("invalid $skip: '${v}'")
+          }
+        }
+      } else if k == "$sort" {
+        for part in v.split(",") {
+          trimmed = part.strip()
+          if trimmed.size == 0 {
+            continue
+          }
+          colon = -1
+          for i in 0..trimmed.size {
+            if trimmed[i] == 58 {
+              colon = i
+            }
+          }
+          if colon > 0 {
+            fname = trimmed[..colon]
+            dstr = trimmed[(colon + 1)..]
+            dir = if dstr == "-1" || dstr == "desc" { -1 } else { 1 }
+            q.sort.push(SortKey { field: fname, dir: dir })
+          } else {
+            q.sort.push(SortKey { field: trimmed, dir: 1 })
+          }
+        }
+      } else if k == "$select" {
+        for part in v.split(",") {
+          trimmed = part.strip()
+          if trimmed.size > 0 {
+            q.select.push(trimmed)
+          }
+        }
+      } else if k.starts_with("$") {
+        // Ignore unknown reserved $ parameters
+      } else {
+        pk = parse_bracket_op(k)
+        list = q.filters.get(pk.field) ?? []
+        list.push(RawCondition { op: pk.op, raw: v })
+        q.filters[pk.field] = list
+      }
+    }
+    q
+  }
+
+  pub fn apply_limit_caps(default_limit: Int?, max_limit: Int?) {
+    if _ = self.limit { } else {
+      if dl = default_limit {
+        self.limit = dl
+      }
+    }
+    if cur = self.limit {
+      if ml = max_limit {
+        if cur > ml {
+          self.limit = ml
+        }
+      }
+    }
+  }
+
+  pub fn typed_filters(schema: Schema?): Hash(String, Array(TypedCondition)) | ServiceError {
+    if err = self.parse_error {
+      return err
+    }
+    out = Hash(String, Array(TypedCondition)).new()
+    for field in self.filters.keys() {
+      target_kind: FieldType = :str
+      if sc = schema {
+        if fd = sc.find_field(field) {
+          if fd.kind == :array_t {
+            target_kind = fd.element_type ?? :str
+          } else {
+            target_kind = fd.kind
+          }
+        }
+      }
+      raws = self.filters.get(field) ?? []
+      tlist: Array(TypedCondition) = []
+      for rc in raws {
+        if rc.op == :in_op || rc.op == :nin {
+          vals: Array(AnyData) = []
+          for part in rc.raw.split(",") {
+            switch coerce_scalar(part, target_kind) {
+              case e: ServiceError { return e }
+              case v: Bool { vals.push(v) }
+              case v: Int { vals.push(v) }
+              case v: Float64 { vals.push(v) }
+              case v: String { vals.push(v) }
+              case v: time.Time { vals.push(v) }
+              else { }
+            }
+          }
+          tlist.push(TypedCondition { op: rc.op, val: vals })
+        } else {
+          switch coerce_scalar(rc.raw, target_kind) {
+            case e: ServiceError { return e }
+            case v: Bool { tlist.push(TypedCondition { op: rc.op, val: v }) }
+            case v: Int { tlist.push(TypedCondition { op: rc.op, val: v }) }
+            case v: Float64 { tlist.push(TypedCondition { op: rc.op, val: v }) }
+            case v: String { tlist.push(TypedCondition { op: rc.op, val: v }) }
+            case v: time.Time { tlist.push(TypedCondition { op: rc.op, val: v }) }
+            else { }
+          }
+        }
+      }
+      out[field] = tlist
+    }
+    out
+  }
+
+  // Canonical SHA-256 fingerprint used by Alumna.cache for `find` cache keys.
+  pub fn fingerprint: String {
+    buf = Buf.new()
+    fkeys = self.filters.keys()
+    fkeys.sort()
+    buf.push_str("f:")
+    for fk in fkeys {
+      buf.push_str(fk)
+      buf.push_str("=[")
+      for rc in self.filters.get(fk) ?? [] {
+        buf.push_str(rc.op.to_s())
+        buf.push_str(":")
+        buf.push_str(rc.raw)
+        buf.push_str(";")
+      }
+      buf.push_str("],")
+    }
+    buf.push_str("l:")
+    if l = self.limit { buf.push_str("${l}") }
+    buf.push_str(";k:")
+    if sk = self.skip { buf.push_str("${sk}") }
+    buf.push_str(";s:")
+    for sk in self.sort {
+      buf.push_str("${sk.field}:${sk.dir},")
+    }
+    sels: Array(String) = []
+    for s in self.select {
+      sels.push(s)
+    }
+    sels.sort()
+    buf.push_str(";p:")
+    for s in sels {
+      buf.push_str(s)
+      buf.push_str(",")
+    }
+    digest.sha256_hex(buf.to_bytes())
+  }
+}

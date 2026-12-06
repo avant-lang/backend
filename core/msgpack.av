@@ -1,0 +1,413 @@
+// Pure-Avant MessagePack encoder & decoder for Alumna's AnyData and Record types.
+// Enforces a 65,536 element pre-allocation cap against OOM DoS payloads.
+
+import core.json_codec { CodecError }
+import core.types { AnyData, Record, empty_record }
+import std.time
+
+const max_container_items = 65536
+const max_depth = 64
+
+fn push_u16_be(buf: Buf, n: Int) {
+  buf.push_byte((n >> 8) & 255)
+  buf.push_byte(n & 255)
+}
+
+fn push_u32_be(buf: Buf, n: Int) {
+  buf.push_byte((n >> 24) & 255)
+  buf.push_byte((n >> 16) & 255)
+  buf.push_byte((n >> 8) & 255)
+  buf.push_byte(n & 255)
+}
+
+fn push_i64_be(buf: Buf, n: Int) {
+  buf.push_byte((n >> 56) & 255)
+  buf.push_byte((n >> 48) & 255)
+  buf.push_byte((n >> 40) & 255)
+  buf.push_byte((n >> 32) & 255)
+  buf.push_byte((n >> 24) & 255)
+  buf.push_byte((n >> 16) & 255)
+  buf.push_byte((n >> 8) & 255)
+  buf.push_byte(n & 255)
+}
+
+fn write_int(buf: Buf, n: Int) {
+  if n >= 0 {
+    if n <= 127 {
+      buf.push_byte(n)
+    } else if n <= 255 {
+      buf.push_byte(0xcc)
+      buf.push_byte(n)
+    } else if n <= 65535 {
+      buf.push_byte(0xcd)
+      push_u16_be(buf, n)
+    } else if n <= 4294967295 {
+      buf.push_byte(0xce)
+      push_u32_be(buf, n)
+    } else {
+      buf.push_byte(0xd3)
+      push_i64_be(buf, n)
+    }
+  } else {
+    if n >= -32 {
+      buf.push_byte(n & 255)
+    } else if n >= -128 {
+      buf.push_byte(0xd0)
+      buf.push_byte(n & 255)
+    } else if n >= -32768 {
+      buf.push_byte(0xd1)
+      push_u16_be(buf, n & 65535)
+    } else if n >= -2147483648 {
+      buf.push_byte(0xd2)
+      push_u32_be(buf, n & 4294967295)
+    } else {
+      buf.push_byte(0xd3)
+      push_i64_be(buf, n)
+    }
+  }
+}
+
+fn write_str(buf: Buf, s: String) {
+  n = s.size
+  if n <= 31 {
+    buf.push_byte(0xa0 | n)
+  } else if n <= 255 {
+    buf.push_byte(0xd9)
+    buf.push_byte(n)
+  } else if n <= 65535 {
+    buf.push_byte(0xda)
+    push_u16_be(buf, n)
+  } else {
+    buf.push_byte(0xdb)
+    push_u32_be(buf, n)
+  }
+  buf.push_str(s)
+}
+
+fn write_bin(buf: Buf, bs: Bytes) {
+  n = bs.size
+  if n <= 255 {
+    buf.push_byte(0xc4)
+    buf.push_byte(n)
+  } else if n <= 65535 {
+    buf.push_byte(0xc5)
+    push_u16_be(buf, n)
+  } else {
+    buf.push_byte(0xc6)
+    push_u32_be(buf, n)
+  }
+  buf.push_bytes(bs)
+}
+
+fn write_arr_header(buf: Buf, n: Int) {
+  if n <= 15 {
+    buf.push_byte(0x90 | n)
+  } else if n <= 65535 {
+    buf.push_byte(0xdc)
+    push_u16_be(buf, n)
+  } else {
+    buf.push_byte(0xdd)
+    push_u32_be(buf, n)
+  }
+}
+
+fn write_map_header(buf: Buf, n: Int) {
+  if n <= 15 {
+    buf.push_byte(0x80 | n)
+  } else if n <= 65535 {
+    buf.push_byte(0xde)
+    push_u16_be(buf, n)
+  } else {
+    buf.push_byte(0xdf)
+    push_u32_be(buf, n)
+  }
+}
+
+pub fn write_mp(buf: Buf, v: AnyData) {
+  switch v {
+    case nil {
+      buf.push_byte(0xc0)
+    }
+    case b: Bool {
+      if b {
+        buf.push_byte(0xc3)
+      } else {
+        buf.push_byte(0xc2)
+      }
+    }
+    case n: Int {
+      write_int(buf, n)
+    }
+    case f: Float64 {
+      buf.push_byte(0xcb)
+      buf.push_f64_be(f)
+    }
+    case s: String {
+      write_str(buf, s)
+    }
+    case t: time.Time {
+      write_str(buf, t.iso())
+    }
+    case bs: Bytes {
+      write_bin(buf, bs)
+    }
+    case arr: Array(AnyData) {
+      write_arr_header(buf, arr.size)
+      for item in arr {
+        write_mp(buf, item)
+      }
+    }
+    case h: Hash(String, AnyData) {
+      keys = h.keys()
+      write_map_header(buf, keys.size)
+      for k in keys {
+        write_str(buf, k)
+        if val = h.get(k) {
+          write_mp(buf, val)
+        } else {
+          buf.push_byte(0xc0)
+        }
+      }
+    }
+  }
+}
+
+pub fn encode_any(v: AnyData): Bytes {
+  buf = Buf.new()
+  write_mp(buf, v)
+  buf.to_bytes()
+}
+
+pub fn encode_record(r: Record): Bytes {
+  buf = Buf.new()
+  write_mp(buf, r)
+  buf.to_bytes()
+}
+
+pub fn encode_records(rs: Array(Record)): Bytes {
+  buf = Buf.new()
+  write_arr_header(buf, rs.size)
+  for r in rs {
+    write_mp(buf, r)
+  }
+  buf.to_bytes()
+}
+
+struct Decoded {
+  pub val: AnyData
+}
+
+class Reader {
+  pub data: Bytes
+  pub pos: Int = 0
+
+  pub fn initialize(self.data) {
+  }
+
+  fn need(n: Int): Void | CodecError {
+    if n < 0 || self.pos + n > self.data.size {
+      return CodecError { msg: "Malformed MessagePack: unexpected EOF" }
+    }
+    return
+  }
+
+  fn read_u8: Int | CodecError {
+    self.need(1)?
+    b = self.data[self.pos]
+    self.pos += 1
+    b
+  }
+
+  fn read_u16: Int | CodecError {
+    self.need(2)?
+    v = (self.data[self.pos] << 8) | self.data[self.pos + 1]
+    self.pos += 2
+    v
+  }
+
+  fn read_u32: Int | CodecError {
+    self.need(4)?
+    p = self.pos
+    v = (self.data[p] << 24) | (self.data[p + 1] << 16) | (self.data[p + 2] << 8) | self.data[p + 3]
+    self.pos += 4
+    v
+  }
+
+  fn read_i64: Int | CodecError {
+    self.need(8)?
+    v = self.data.read_i64_be(self.pos)
+    self.pos += 8
+    v
+  }
+
+  fn read_f64: Float64 | CodecError {
+    self.need(8)?
+    v = self.data.read_f64_be(self.pos)
+    self.pos += 8
+    v
+  }
+
+  fn read_bytes(n: Int): Bytes | CodecError {
+    self.need(n)?
+    bs = self.data.slice(self.pos, self.pos + n)
+    self.pos += n
+    bs
+  }
+
+  fn read_str(n: Int): String | CodecError {
+    bs = self.read_bytes(n)?
+    if s = String.from_utf8(bs) {
+      return s
+    }
+    CodecError { msg: "Malformed MessagePack: invalid UTF-8 string" }
+  }
+
+  fn read_array(count: Int, depth: Int): Decoded | CodecError {
+    if count > max_container_items {
+      return CodecError { msg: "Malformed MessagePack: array size exceeds limit" }
+    }
+    out: Array(AnyData) = []
+    for i in 0..count {
+      d = self.read_value(depth + 1)?
+      out.push(d.val)
+    }
+    Decoded { val: out }
+  }
+
+  fn read_map(count: Int, depth: Int): Decoded | CodecError {
+    if count > max_container_items {
+      return CodecError { msg: "Malformed MessagePack: map size exceeds limit" }
+    }
+    out = empty_record()
+    for i in 0..count {
+      kd = self.read_value(depth + 1)?
+      key = switch kd.val {
+        case s: String { s }
+        else { return CodecError { msg: "Malformed MessagePack: map key must be a string" } }
+      }
+      vd = self.read_value(depth + 1)?
+      out[key] = vd.val
+    }
+    Decoded { val: out }
+  }
+
+  pub fn read_value(depth: Int): Decoded | CodecError {
+    if depth > max_depth {
+      return CodecError { msg: "Malformed MessagePack: nesting too deep" }
+    }
+    tag = self.read_u8()?
+    // Positive fixint (0x00..0x7f)
+    if tag <= 0x7f {
+      return Decoded { val: tag }
+    }
+    // Fixmap (0x80..0x8f)
+    if tag >= 0x80 && tag <= 0x8f {
+      return self.read_map(tag & 0x0f, depth)
+    }
+    // Fixarray (0x90..0x9f)
+    if tag >= 0x90 && tag <= 0x9f {
+      return self.read_array(tag & 0x0f, depth)
+    }
+    // Fixstr (0xa0..0xbf)
+    if tag >= 0xa0 && tag <= 0xbf {
+      s = self.read_str(tag & 0x1f)?
+      return Decoded { val: s }
+    }
+    // Negative fixint (0xe0..0xff)
+    if tag >= 0xe0 {
+      return Decoded { val: tag - 256 }
+    }
+    if tag == 0xc0 {
+      return Decoded { val: nil }
+    }
+    if tag == 0xc2 {
+      return Decoded { val: false }
+    }
+    if tag == 0xc3 {
+      return Decoded { val: true }
+    }
+    if tag == 0xc4 {
+      b = self.read_bytes(self.read_u8()?)?
+      return Decoded { val: b }
+    }
+    if tag == 0xc5 {
+      b = self.read_bytes(self.read_u16()?)?
+      return Decoded { val: b }
+    }
+    if tag == 0xc6 {
+      b = self.read_bytes(self.read_u32()?)?
+      return Decoded { val: b }
+    }
+    if tag == 0xcb {
+      f = self.read_f64()?
+      return Decoded { val: f }
+    }
+    if tag == 0xcc {
+      v = self.read_u8()?
+      return Decoded { val: v }
+    }
+    if tag == 0xcd {
+      v = self.read_u16()?
+      return Decoded { val: v }
+    }
+    if tag == 0xce {
+      v = self.read_u32()?
+      return Decoded { val: v }
+    }
+    if tag == 0xd0 {
+      b = self.read_u8()?
+      return Decoded { val: if b >= 128 { b - 256 } else { b } }
+    }
+    if tag == 0xd1 {
+      u = self.read_u16()?
+      return Decoded { val: if u >= 32768 { u - 65536 } else { u } }
+    }
+    if tag == 0xd2 {
+      u = self.read_u32()?
+      return Decoded { val: if u >= 2147483648 { u - 4294967296 } else { u } }
+    }
+    if tag == 0xd3 {
+      v = self.read_i64()?
+      return Decoded { val: v }
+    }
+    if tag == 0xd9 {
+      s = self.read_str(self.read_u8()?)?
+      return Decoded { val: s }
+    }
+    if tag == 0xda {
+      s = self.read_str(self.read_u16()?)?
+      return Decoded { val: s }
+    }
+    if tag == 0xdb {
+      s = self.read_str(self.read_u32()?)?
+      return Decoded { val: s }
+    }
+    if tag == 0xdc {
+      return self.read_array(self.read_u16()?, depth)
+    }
+    if tag == 0xdd {
+      return self.read_array(self.read_u32()?, depth)
+    }
+    if tag == 0xde {
+      return self.read_map(self.read_u16()?, depth)
+    }
+    if tag == 0xdf {
+      return self.read_map(self.read_u32()?, depth)
+    }
+    CodecError { msg: "Malformed MessagePack: unsupported tag ${tag}" }
+  }
+}
+
+pub fn decode_any(data: Bytes): AnyData | CodecError {
+  r = Reader.new(data)
+  d = r.read_value(0)?
+  d.val
+}
+
+pub fn decode_record(data: Bytes): Record | CodecError {
+  switch decode_any(data) {
+    case e: CodecError { e }
+    case h: Hash(String, AnyData) { h }
+    else { CodecError { msg: "Request body must be a MessagePack map" } }
+  }
+}

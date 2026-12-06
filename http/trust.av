@@ -1,0 +1,278 @@
+// Reverse-proxy trust & CIDR IPv4/IPv6 matching (RFC 7239 Forwarded, X-Forwarded-For, X-Real-IP).
+
+import service.context { HeadersView, ascii_lower }
+
+pub enum TrustMode {
+  none
+  all
+  list
+}
+
+pub struct IpAddr {
+  pub is_v6: Bool
+  pub hi: Int
+  pub lo: Int
+}
+
+pub struct IpCidr {
+  pub is_v6: Bool
+  pub hi: Int
+  pub lo: Int
+  pub prefix: Int
+
+  pub fn contains(ip: IpAddr): Bool {
+    if self.is_v6 != ip.is_v6 {
+      return false
+    }
+    if !self.is_v6 {
+      if self.prefix == 0 { return true }
+      shift = 32 - self.prefix
+      return (self.lo >> shift) == (ip.lo >> shift)
+    }
+    if self.prefix == 0 { return true }
+    if self.prefix <= 64 {
+      shift = 64 - self.prefix
+      return (self.hi >> shift) == (ip.hi >> shift)
+    }
+    if self.hi != ip.hi { return false }
+    shift = 128 - self.prefix
+    (self.lo >> shift) == (ip.lo >> shift)
+  }
+}
+
+pub fn parse_ipv4(s: String): IpAddr? {
+  parts = s.split(".")
+  if parts.size != 4 {
+    return nil
+  }
+  acc = 0
+  for p in parts {
+    if p.size == 0 || p.size > 3 {
+      return nil
+    }
+    if n = p.to_i() {
+      if n < 0 || n > 255 {
+        return nil
+      }
+      acc = (acc << 8) | n
+    } else {
+      return nil
+    }
+  }
+  IpAddr { is_v6: false, hi: 0, lo: acc }
+}
+
+fn parse_hex_group(s: String): Int? {
+  if s.size == 0 || s.size > 4 {
+    return nil
+  }
+  acc = 0
+  for i in 0..s.size {
+    b = s[i]
+    d = if b >= 48 && b <= 57 {
+      b - 48
+    } else if b >= 65 && b <= 70 {
+      b - 55
+    } else if b >= 97 && b <= 102 {
+      b - 87
+    } else {
+      return nil
+    }
+    acc = (acc << 4) | d
+  }
+  acc
+}
+
+pub fn parse_ipv6(s: String): IpAddr? {
+  if !s.contains(":") {
+    return nil
+  }
+  dbl = -1
+  for i in 0..(s.size - 1) {
+    if s[i] == 58 && s[i + 1] == 58 {
+      if dbl >= 0 { return nil }
+      dbl = i
+    }
+  }
+  groups = Array(Int).new(8, 0)
+  if dbl >= 0 {
+    left_s = s[..dbl]
+    right_s = s[(dbl + 2)..]
+    left_parts: Array(String) = if left_s.size == 0 { [] } else { left_s.split(":") }
+    right_parts: Array(String) = if right_s.size == 0 { [] } else { right_s.split(":") }
+    if left_parts.size + right_parts.size > 7 {
+      return nil
+    }
+    for i, lp in left_parts {
+      groups[i] = parse_hex_group(lp) ?? return nil
+    }
+    offset = 8 - right_parts.size
+    for i, rp in right_parts {
+      groups[offset + i] = parse_hex_group(rp) ?? return nil
+    }
+  } else {
+    parts = s.split(":")
+    if parts.size != 8 {
+      return nil
+    }
+    for i, p in parts {
+      groups[i] = parse_hex_group(p) ?? return nil
+    }
+  }
+  hi = (groups[0] << 48) | (groups[1] << 32) | (groups[2] << 16) | groups[3]
+  lo = (groups[4] << 48) | (groups[5] << 32) | (groups[6] << 16) | groups[7]
+  IpAddr { is_v6: true, hi: hi, lo: lo }
+}
+
+pub fn parse_ip(s: String): IpAddr? {
+  if v4 = parse_ipv4(s) {
+    return v4
+  }
+  parse_ipv6(s)
+}
+
+pub fn parse_cidr(spec: String): IpCidr? {
+  slash = -1
+  for i in 0..spec.size {
+    if spec[i] == 47 {
+      slash = i
+      break
+    }
+  }
+  if slash < 0 {
+    if ip = parse_ip(spec) {
+      return IpCidr { is_v6: ip.is_v6, hi: ip.hi, lo: ip.lo, prefix: if ip.is_v6 { 128 } else { 32 } }
+    }
+    return nil
+  }
+  addr_s = spec[..slash]
+  pfx_s = spec[(slash + 1)..]
+  ip = parse_ip(addr_s) ?? return nil
+  pfx = pfx_s.to_i() ?? return nil
+  max_p = if ip.is_v6 { 128 } else { 32 }
+  if pfx < 0 || pfx > max_p {
+    return nil
+  }
+  IpCidr { is_v6: ip.is_v6, hi: ip.hi, lo: ip.lo, prefix: pfx }
+}
+
+fn is_trusted(ip_str: String, cidrs: Array(IpCidr)): Bool {
+  if ip = parse_ip(ip_str) {
+    for c in cidrs {
+      if c.contains(ip) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn strip_forwarded_ip(raw: String): String {
+  s = raw.strip()
+  if s.size >= 2 && s[0] == 34 && s[s.size - 1] == 34 {
+    s = s[1..(s.size - 1)]
+  }
+  if s.size >= 2 && s[0] == 91 {
+    // [ipv6] or [ipv6]:port
+    for i in 1..s.size {
+      if s[i] == 93 {
+        return s[1..i]
+      }
+    }
+  }
+  // IPv4 with optional :port
+  if !s.contains("::") {
+    colon = -1
+    count = 0
+    for i in 0..s.size {
+      if s[i] == 58 {
+        colon = i
+        count += 1
+      }
+    }
+    if count == 1 && colon > 0 {
+      return s[..colon]
+    }
+  }
+  s
+}
+
+fn extract_forwarded_ips(hdr: String): Array(String) {
+  out: Array(String) = []
+  if hdr.size > 2048 {
+    return out
+  }
+  for entry in hdr.split(",") {
+    for part in entry.split(";") {
+      trimmed = part.strip()
+      low = ascii_lower(trimmed)
+      if low.starts_with("for=") {
+        cand = strip_forwarded_ip(trimmed[4..])
+        if _ = parse_ip(cand) {
+          out.push(cand)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn extract_xff_ips(hdr: String): Array(String) {
+  out: Array(String) = []
+  for part in hdr.split(",") {
+    cand = strip_forwarded_ip(part)
+    if _ = parse_ip(cand) {
+      out.push(cand)
+    }
+  }
+  out
+}
+
+fn pick_from_chain(ips: Array(String), peer: String, mode: TrustMode, cidrs: Array(IpCidr)): String {
+  if ips.size == 0 {
+    return peer
+  }
+  if mode == :all {
+    return ips[0]
+  }
+  chain: Array(String) = []
+  for x in ips { chain.push(x) }
+  chain.push(peer)
+  i = chain.size - 1
+  while i >= 0 {
+    if !is_trusted(chain[i], cidrs) {
+      return chain[i]
+    }
+    i -= 1
+  }
+  chain[0]
+}
+
+pub fn resolve_remote_ip(direct_peer: String, headers: HeadersView, mode: TrustMode, cidrs: Array(IpCidr)): String {
+  peer = if direct_peer.size == 0 { "-" } else { direct_peer }
+  if mode == :none {
+    return peer
+  }
+  if mode == :list && !is_trusted(peer, cidrs) {
+    return peer
+  }
+  if fwd = headers.get("forwarded") {
+    ips = extract_forwarded_ips(fwd)
+    if ips.size > 0 {
+      return pick_from_chain(ips, peer, mode, cidrs)
+    }
+  }
+  if xff = headers.get("x-forwarded-for") {
+    ips = extract_xff_ips(xff)
+    if ips.size > 0 {
+      return pick_from_chain(ips, peer, mode, cidrs)
+    }
+  }
+  if xri = headers.get("x-real-ip") {
+    cand = strip_forwarded_ip(xri)
+    if _ = parse_ip(cand) {
+      return cand
+    }
+  }
+  peer
+}

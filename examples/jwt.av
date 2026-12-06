@@ -1,0 +1,42 @@
+// JWT-authenticated API with HS256 token verification, rate limiting, and response caching.
+import app { App, ServiceBuilder }
+import core.types { Record }
+import rule.builtin
+import schema.schema { Schema }
+import std.http
+import store.cache { MemoryCache }
+
+pub fn main {
+  secret = "super-secret-signing-key"
+  rl_store = builtin.MemoryRateLimitStore.create_new().to_port()
+  cache_port = MemoryCache.create_new().to_port()
+  cache_rule = builtin.cache(cache_port, 5000)
+
+  note_schema = Schema.builder()
+  .str("title", min_length: 1)
+  .str("body", required: false)
+  .build()
+
+  my_app = App.builder()
+  .before(builtin.rate_limit(limit: 120, window_sec: 60, store: rl_store), on: :all)
+  .use_memory("/notes", schema: note_schema, setup: (sb: ServiceBuilder) {
+    sb.before(builtin.jwt_rule(secret), on: :all)
+    sb.before(builtin.validate(note_schema), on: :write)
+    sb.before(cache_rule, on: :read)
+    sb.after(cache_rule, on: :all)
+  })
+  .build()
+
+  demo_claims: Record = ["sub": "user-1", "role": "admin"]
+  if token = builtin.jwt_encode(demo_claims, secret) {
+    print("Demo Bearer token: ${token}")
+  } else _ { }
+
+  if srv = http.listen(3002, host: "127.0.0.1") {
+    _ = my_app.mount_server(srv)
+    print("Listening on http://127.0.0.1:3002/notes")
+    srv.serve()
+  } else e {
+    print("listen failed: ${e.message}")
+  }
+}

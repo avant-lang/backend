@@ -1,0 +1,170 @@
+import core.types { AnyData, Record, dig_int, dig_str }
+import rule.engine { RuleSet, compile_pipelines, run_before, run_errors, run_phase }
+import schema.schema { Schema }
+import service.adapter { MemoryAdapter }
+import service.context { Cookie, HeadersView, ParamsView, RuleContext }
+import service.error { ServiceError }
+import service.query { Query }
+import std.testing
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("Query parsing, typed coercion, limit caps, and fingerprint", () {
+    user_schema = Schema.builder()
+    .str("name")
+    .int("age")
+    .bool("active", required: false)
+    .array_of("tags", :str, required: false)
+    .build()
+
+    q = Query.parse([
+      ("age[$gte]", "18"),
+      ("tags[$in]", "admin,dev"),
+      ("active", "true"),
+      ("$limit", "10"),
+      ("$skip", "2"),
+      ("$sort", "age:-1,name:1"),
+      ("$select", "name,age"),
+    ])
+    q.apply_limit_caps(5, 8)
+    t.check((q.limit ?? 0) == 8, "max_limit clamps existing $limit")
+    t.check((q.skip ?? 0) == 2, "$skip parsed")
+    t.check(q.sort.size == 2 && q.sort[0].dir == -1, "$sort parsed")
+    t.check(q.select.size == 2, "$select parsed")
+    t.check(q.fingerprint().size == 64, "SHA-256 query fingerprint")
+
+    if tf = q.typed_filters(user_schema) {
+      t.check(tf.has("age") && tf.has("tags") && tf.has("active"), "typed_filters keys")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    bad_q = Query.parse([("age", "not-an-int")])
+    if _ = bad_q.typed_filters(user_schema) {
+      t.check(false, "bad int must fail")
+    } else e {
+      t.check(e.status == 400, "bad int returns 400")
+    }
+    nil
+  })
+
+  t.test("RuleEngine phases, :name MethodScope, short-circuit, and App/Service error boundary", () {
+    app_r = RuleSet.new()
+    svc_r = RuleSet.new()
+
+    trace: Array(String) = []
+    app_r.before((ctx) {
+      ctx.store["step1"] = "app_before"
+      nil
+    }, on: :all)
+    svc_r.before((ctx) {
+      ctx.store["step2"] = "svc_before"
+      nil
+    }, on: :write)
+    svc_r.after((ctx) {
+      ctx.store["step3"] = "svc_after"
+      nil
+    }, on: :create)
+    app_r.on_error((ctx) {
+      ctx.store["app_err"] = true
+      nil
+    }, on: :all)
+    svc_r.on_error((ctx) {
+      ctx.store["svc_err"] = true
+      nil
+    }, on: :all)
+
+    compiled = compile_pipelines(app_r, svc_r)
+    pipe_create = compiled.for_method(:create)
+    ctx = RuleContext.new("/users", :create)
+    out = run_before(pipe_create, ctx)
+    t.check(out.ok, "before ok")
+    t.check((dig_str(ctx.store, "step1") ?? "") == "app_before", "app before ran")
+    t.check((dig_str(ctx.store, "step2") ?? "") == "svc_before", "svc before ran")
+    t.check(run_phase(pipe_create.after_rules, ctx, :after), "after ran")
+    t.check((dig_str(ctx.store, "step3") ?? "") == "svc_after", "svc after ran")
+
+    // :options is excluded from :all by design
+    pipe_opts = compiled.for_method(:options)
+    t.check(pipe_opts.before_rules.size == 0, ":options excluded from :all")
+
+    // Cookie serialization with :lax shorthand
+    ck = Cookie { name: "alumna.sid", value: "abc", max_age: 3600, same_site: :lax }
+    t.check(ck.to_set_cookie_header().contains("alumna.sid=abc; Max-Age=3600; Path=/; HttpOnly; SameSite=Lax"), "Cookie Set-Cookie header")
+    _ = trace
+    nil
+  })
+
+  t.test("MemoryAdapter CRUD, unique constraints, filtering, sorting, skip/limit, $select, $unset", () {
+    user_schema = Schema.builder()
+    .str("email", format: :email, unique: true)
+    .int("age")
+    .str("bio", required: false)
+    .build()
+    adapter = MemoryAdapter.create_new(user_schema)
+    port = adapter.to_port()
+
+    c1 = RuleContext.new("/users", :create, data: ["email": "ada@example.com", "age": 36, "bio": "math"])
+    id1 = ""
+    if r1 = port.call_method(c1) {
+      id1 = dig_str(r1.rec, "id") ?? ""
+      t.check(id1 == "1", "first id is 1")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Duplicate unique email -> 422
+    c_dup = RuleContext.new("/users", :create, data: ["email": "ada@example.com", "age": 40])
+    if _ = port.call_method(c_dup) {
+      t.check(false, "duplicate email must error")
+    } else e {
+      t.check(e.status == 422, "duplicate email 422")
+    }
+
+    // Second record
+    c2 = RuleContext.new("/users", :create, data: ["email": "grace@example.com", "age": 50])
+    _ = port.call_method(c2)
+
+    // Find with filter + sort + select
+    cf = RuleContext.new(
+      "/users",
+      :find,
+      params: ParamsView.new([("age[$gte]", "30"), ("$sort", "age:-1"), ("$select", "email")])
+    )
+    if rf = port.call_method(cf) {
+      t.check(rf.list.size == 2, "find matched 2")
+      t.check((dig_str(rf.list[0], "email") ?? "") == "grace@example.com", "sorted desc by age")
+      t.check(!rf.list[0].has("age"), "$select omitted age")
+      t.check(rf.list[0].has("id"), "$select always keeps id")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Patch with $unset
+    cp = RuleContext.new("/users", :patch, id: id1, data: ["age": 37, "$unset": ["bio": true]])
+    if rp = port.call_method(cp) {
+      t.check((dig_int(rp.rec, "age") ?? 0) == 37, "patch updated age")
+      t.check(!rp.rec.has("bio"), "patch $unset removed bio")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // Remove & 404 on subsequent get
+    cr = RuleContext.new("/users", :remove, id: id1)
+    if _ = port.call_method(cr) {
+      t.check(true, "remove ok")
+    } else e {
+      t.check(false, e.message())
+    }
+    cg = RuleContext.new("/users", :get, id: id1)
+    if _ = port.call_method(cg) {
+      t.check(false, "get after remove must 404")
+    } else e {
+      t.check(e.status == 404, "get after remove 404")
+    }
+    nil
+  })
+
+  t.finish()
+}

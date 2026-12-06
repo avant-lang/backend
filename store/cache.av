@@ -1,0 +1,159 @@
+// CachePort (closure-erased const class) and thread-safe MemoryCache.
+// Bytes are immutable in Avant, so MemoryCache needs zero defensive copies.
+
+import store.error { StoreError }
+import std.sync
+
+pub const class CachePort {
+  pub get_fn: fn(String): Bytes? | StoreError
+  pub set_fn: fn(String, Bytes, Int?): Void | StoreError
+  pub set_nx_fn: fn(String, Bytes, Int?): Bool | StoreError
+  pub delete_fn: fn(String): Void | StoreError
+  pub incr_fn: fn(String): Int | StoreError
+
+  pub fn initialize(self.get_fn, self.set_fn, self.set_nx_fn, self.delete_fn, self.incr_fn) {
+  }
+
+  pub fn get(key: String): Bytes? | StoreError { (self.get_fn)(key) }
+  pub fn set(key: String, value: Bytes, ttl_ms: Int? = nil): Void | StoreError { return (self.set_fn)(key, value, ttl_ms) }
+  pub fn set_nx(key: String, value: Bytes, ttl_ms: Int? = nil): Bool | StoreError { (self.set_nx_fn)(key, value, ttl_ms) }
+  pub fn delete(key: String): Void | StoreError { return (self.delete_fn)(key) }
+  pub fn incr(key: String): Int | StoreError { (self.incr_fn)(key) }
+}
+
+struct CacheEntry {
+  pub value: Bytes
+  pub expires_at: Int // 0 = no expiry
+}
+
+class CacheState {
+  pub entries: Hash(String, CacheEntry) = Hash(String, CacheEntry).new()
+  pub ops: Int = 0
+  pub cleanup_every: Int
+
+  pub fn initialize(self.cleanup_every) {
+  }
+
+  pub fn maybe_prune(now: Int) {
+    self.ops += 1
+    if self.ops < self.cleanup_every {
+      return
+    }
+    self.ops = 0
+    dead: Array(String) = []
+    for k in self.entries.keys() {
+      if ent = self.entries.get(k) {
+        if ent.expires_at > 0 && now >= ent.expires_at {
+          dead.push(k)
+        }
+      }
+    }
+    for k in dead {
+      self.entries.delete(k)
+    }
+  }
+}
+
+pub const class MemoryCache {
+  state: sync.Mutex(CacheState)
+
+  pub fn self.create_new(cleanup_every: Int = 1024): MemoryCache {
+    if cleanup_every < 1 {
+      panic("MemoryCache cleanup_every must be >= 1")
+    }
+    MemoryCache.new(sync.Mutex(CacheState).new(CacheState.new(cleanup_every)))
+  }
+
+  fn initialize(self.state) {
+  }
+
+  pub fn get(key: String): Bytes? | StoreError {
+    now = now_ms()
+    self.state.with (st): Bytes? {
+      st.maybe_prune(now)
+      if ent = st.entries.get(key) {
+        if ent.expires_at > 0 && now >= ent.expires_at {
+          st.entries.delete(key)
+          return nil
+        }
+        return ent.value
+      }
+      nil
+    }
+  }
+
+  pub fn set(key: String, value: Bytes, ttl_ms: Int? = nil): Void | StoreError {
+    exp = if t = ttl_ms {
+      if t <= 0 {
+        panic("Cache ttl_ms must be > 0")
+      }
+      now_ms() + t
+    } else {
+      0
+    }
+    now = now_ms()
+    self.state.with (st) {
+      st.maybe_prune(now)
+      st.entries[key] = CacheEntry { value: value, expires_at: exp }
+    }
+    return
+  }
+
+  pub fn set_nx(key: String, value: Bytes, ttl_ms: Int? = nil): Bool | StoreError {
+    exp = if t = ttl_ms {
+      if t <= 0 {
+        panic("Cache ttl_ms must be > 0")
+      }
+      now_ms() + t
+    } else {
+      0
+    }
+    now = now_ms()
+    self.state.with (st): Bool {
+      st.maybe_prune(now)
+      if ent = st.entries.get(key) {
+        if ent.expires_at == 0 || now < ent.expires_at {
+          return false
+        }
+      }
+      st.entries[key] = CacheEntry { value: value, expires_at: exp }
+      true
+    }
+  }
+
+  pub fn delete(key: String): Void | StoreError {
+    self.state.with (st) {
+      st.entries.delete(key)
+    }
+    return
+  }
+
+  pub fn incr(key: String): Int | StoreError {
+    now = now_ms()
+    self.state.with (st): Int {
+      st.maybe_prune(now)
+      cur = 0
+      if ent = st.entries.get(key) {
+        if ent.expires_at == 0 || now < ent.expires_at {
+          if s = String.from_utf8(ent.value) {
+            cur = s.to_i() ?? 0
+          }
+        }
+      }
+      nxt = cur + 1
+      st.entries[key] = CacheEntry { value: "${nxt}".bytes, expires_at: 0 }
+      nxt
+    }
+  }
+
+  pub fn to_port: CachePort {
+    c = self
+    CachePort.new(
+      (k: String): Bytes? | StoreError { c.get(k) },
+      (k: String, v: Bytes, ttl: Int?): Void | StoreError { return c.set(k, v, ttl) },
+      (k: String, v: Bytes, ttl: Int?): Bool | StoreError { c.set_nx(k, v, ttl) },
+      (k: String): Void | StoreError { return c.delete(k) },
+      (k: String): Int | StoreError { c.incr(k) }
+    )
+  }
+}

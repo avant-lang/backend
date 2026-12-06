@@ -1,0 +1,7 @@
+[package]
+name = "alumna"
+version = "0.1.0"
+
+[coverage]
+include = ["."]
+exclude = ["tests", "examples"]

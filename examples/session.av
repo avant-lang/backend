@@ -1,0 +1,46 @@
+// Cookie-based session authentication with SameSite: :lax, HttpOnly cookies, and session rotation.
+import app { App, ServiceBuilder }
+import core.types { Record, dig_str }
+import rule.builtin
+import schema.schema { Schema }
+import service.context { RuleContext }
+import service.error { ServiceError }
+import std.http
+
+pub fn main {
+  sess = builtin.Session.create_new(
+    store: builtin.MemorySessionStore.create_new(default_ttl_sec: 3600).to_port(),
+    cookie_name: "alumna_sid",
+    same_site: :lax,
+    http_only: true
+  )
+
+  profile_schema = Schema.builder()
+  .str("bio", max_length: 500)
+  .build()
+
+  login_rule = (ctx: RuleContext): ServiceError? {
+    email = dig_str(ctx.data, "email") ?? return ServiceError.bad_request("email required")
+    data: Record = ["email": email]
+    _ = sess.start(ctx, data)
+    nil
+  }
+
+  my_app = App.builder()
+  .use_memory("/login", setup: (sb: ServiceBuilder) {
+    sb.after(login_rule, on: :create)
+  })
+  .use_memory("/profiles", schema: profile_schema, setup: (sb: ServiceBuilder) {
+    sb.before(sess.rule(), on: :all)
+    sb.before(builtin.validate(profile_schema), on: :write)
+  })
+  .build()
+
+  if srv = http.listen(3003, host: "127.0.0.1") {
+    _ = my_app.mount_server(srv)
+    print("Listening on http://127.0.0.1:3003")
+    srv.serve()
+  } else e {
+    print("listen failed: ${e.message}")
+  }
+}

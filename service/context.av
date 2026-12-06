@@ -1,0 +1,332 @@
+// RuleContext, HttpOverrides, Cookie, and lazy ParamsView / HeadersView.
+
+import core.types { AnyData, Record, dig_bool, dig_bytes, dig_float, dig_int, dig_str, dig_time, empty_record }
+import schema.schema { ServiceMethod }
+import service.error { ServiceError }
+import service.query { Query }
+import std.time
+
+pub enum RulePhase {
+  before
+  after
+  after_commit
+  error
+}
+
+pub enum SameSite {
+  lax
+  strict
+  none
+
+  pub fn to_s: String {
+    switch self {
+      case lax { "Lax" }
+      case strict { "Strict" }
+      case none { "None" }
+    }
+  }
+}
+
+pub struct Cookie {
+  pub name: String
+  pub value: String
+  pub max_age: Int? = nil
+  pub path: String = "/"
+  pub domain: String = ""
+  pub http_only: Bool = true
+  pub secure: Bool = false
+  pub same_site: SameSite = :lax
+
+  pub fn to_set_cookie_header: String {
+    buf = Buf.new()
+    buf.push_str("${self.name}=${self.value}")
+    if ma = self.max_age {
+      buf.push_str("; Max-Age=${ma}")
+    }
+    if self.path.size > 0 {
+      buf.push_str("; Path=${self.path}")
+    }
+    if self.domain.size > 0 {
+      buf.push_str("; Domain=${self.domain}")
+    }
+    if self.secure {
+      buf.push_str("; Secure")
+    }
+    if self.http_only {
+      buf.push_str("; HttpOnly")
+    }
+    buf.push_str("; SameSite=${self.same_site.to_s()}")
+    buf.to_s()
+  }
+}
+
+pub class HttpOverrides {
+  pub status: Int? = nil
+  pub location: String? = nil
+  pub headers: Hash(String, String) = Hash(String, String).new()
+  pub cookies: Array(Cookie) = []
+
+  pub fn initialize {
+  }
+
+  pub fn set_header(name: String, value: String) {
+    self.headers[name] = value
+  }
+
+  pub fn add_cookie(c: Cookie) {
+    self.cookies.push(c)
+  }
+}
+
+pub fn ascii_lower(s: String): String {
+  buf = Buf.new()
+  for i in 0..s.size {
+    b = s[i]
+    if b >= 65 && b <= 90 {
+      buf.push_byte(b + 32)
+    } else {
+      buf.push_byte(b)
+    }
+  }
+  buf.to_s()
+}
+
+// Case-insensitive request header view with mutable overlay.
+pub class HeadersView {
+  base: Hash(String, String)
+  overlay: Hash(String, String)? = nil
+
+  pub fn initialize(self.base) {
+  }
+
+  pub fn self.empty: HeadersView {
+    HeadersView.new(Hash(String, String).new())
+  }
+
+  pub fn get(name: String): String? {
+    key = ascii_lower(name)
+    if ov = self.overlay {
+      if ov.has(key) {
+        return ov.get(key)
+      }
+    }
+    self.base.get(key)
+  }
+
+  pub fn set(name: String, value: String) {
+    key = ascii_lower(name)
+    if ov = self.overlay {
+      ov[key] = value
+    } else {
+      m = Hash(String, String).new()
+      m[key] = value
+      self.overlay = m
+    }
+  }
+
+  pub fn clone_snapshot: HeadersView {
+    out = Hash(String, String).new()
+    for k in self.base.keys() {
+      if v = self.base.get(k) {
+        out[k] = v
+      }
+    }
+    if ov = self.overlay {
+      for k in ov.keys() {
+        if v = ov.get(k) {
+          out[k] = v
+        }
+      }
+    }
+    HeadersView.new(out)
+  }
+}
+
+// Case-sensitive query parameter view with mutable overlay.
+pub class ParamsView {
+  base: Array((String, String))
+  overlay: Hash(String, String)? = nil
+
+  pub fn initialize(self.base) {
+  }
+
+  pub fn self.empty: ParamsView {
+    ParamsView.new([])
+  }
+
+  pub fn self.from_hash(h: Hash(String, String)): ParamsView {
+    arr: Array((String, String)) = []
+    for k in h.keys() {
+      if v = h.get(k) {
+        arr.push((k, v))
+      }
+    }
+    ParamsView.new(arr)
+  }
+
+  pub fn get(name: String): String? {
+    if ov = self.overlay {
+      if ov.has(name) {
+        return ov.get(name)
+      }
+    }
+    for (k, v) in self.base {
+      if k == name {
+        return v
+      }
+    }
+    nil
+  }
+
+  pub fn set(name: String, value: String) {
+    if ov = self.overlay {
+      ov[name] = value
+    } else {
+      m = Hash(String, String).new()
+      m[name] = value
+      self.overlay = m
+    }
+  }
+
+  pub fn entries: Array((String, String)) {
+    if ov = self.overlay {
+      out: Array((String, String)) = []
+      for k in ov.keys() {
+        if v = ov.get(k) {
+          out.push((k, v))
+        }
+      }
+      for (k, v) in self.base {
+        if !ov.has(k) {
+          out.push((k, v))
+        }
+      }
+      return out
+    }
+    self.base
+  }
+}
+
+pub enum ResultKind {
+  empty
+  record
+  list
+}
+
+pub class ServiceResult {
+  pub kind: ResultKind
+  pub rec: Record
+  pub list: Array(Record)
+
+  pub fn initialize(self.kind, self.rec, self.list) {
+  }
+
+  pub fn self.none: ServiceResult {
+    ServiceResult.new(:empty, empty_record(), [])
+  }
+
+  pub fn self.one(r: Record): ServiceResult {
+    ServiceResult.new(:record, r, [])
+  }
+
+  pub fn self.many(rs: Array(Record)): ServiceResult {
+    ServiceResult.new(:list, empty_record(), rs)
+  }
+}
+
+pub type CallHandler = fn(String, ServiceMethod, Record, ParamsView, HeadersView, String?, Record): ServiceResult | ServiceError
+
+pub class RuleContext {
+  pub path: String
+  pub method: ServiceMethod
+  pub http_method: String
+  pub remote_ip: String
+  pub provider: String
+  pub id: String?
+  pub phase: RulePhase = :before
+  pub params: ParamsView
+  pub headers: HeadersView
+  pub data: Record
+  pub result: ServiceResult = ServiceResult.none()
+  pub result_set: Bool = false
+  pub error: ServiceError? = nil
+  pub http: HttpOverrides = HttpOverrides.new()
+  pub store: Record = empty_record()
+  pub default_query_limit: Int? = nil
+  pub max_query_limit: Int? = nil
+  cached_query: Query? = nil
+  dispatcher: CallHandler? = nil
+
+  pub fn initialize(
+    self.path,
+    self.method,
+    self.http_method = "GET",
+    self.remote_ip = "127.0.0.1",
+    self.provider = "rest",
+    self.id = nil,
+    self.params = ParamsView.empty(),
+    self.headers = HeadersView.empty(),
+    self.data = empty_record(),
+    self.default_query_limit = nil,
+    self.max_query_limit = nil,
+    self.dispatcher = nil
+  ) {
+  }
+
+  pub fn set_result(r: ServiceResult) {
+    self.result = r
+    self.result_set = true
+  }
+
+  pub fn set_record(r: Record) {
+    self.set_result(ServiceResult.one(r))
+  }
+
+  pub fn set_records(rs: Array(Record)) {
+    self.set_result(ServiceResult.many(rs))
+  }
+
+  pub fn query: Query {
+    if q = self.cached_query {
+      return q
+    }
+    q = Query.parse(self.params.entries())
+    q.apply_limit_caps(self.default_query_limit, self.max_query_limit)
+    self.cached_query = q
+    q
+  }
+
+  pub fn data_str(key: String): String? { dig_str(self.data, key) }
+  pub fn data_int(key: String): Int? { dig_int(self.data, key) }
+  pub fn data_float(key: String): Float64? { dig_float(self.data, key) }
+  pub fn data_bool(key: String): Bool? { dig_bool(self.data, key) }
+  pub fn data_time(key: String): time.Time? { dig_time(self.data, key) }
+  pub fn data_bytes(key: String): Bytes? { dig_bytes(self.data, key) }
+
+  // Inter-service call: dispatches through App's full rule pipeline with
+  // provider "internal", isolated params, inherited headers, and shallow-copied store.
+  pub fn call(
+    target_path: String,
+    target_method: ServiceMethod,
+    data: Record = empty_record(),
+    params: ParamsView = ParamsView.empty(),
+    id: String? = nil,
+    extra_store: Record = empty_record()
+  ): ServiceResult | ServiceError {
+    if disp = self.dispatcher {
+      child_store = empty_record()
+      for k in self.store.keys() {
+        if v = self.store.get(k) {
+          child_store[k] = v
+        }
+      }
+      for k in extra_store.keys() {
+        if v = extra_store.get(k) {
+          child_store[k] = v
+        }
+      }
+      return (disp)(target_path, target_method, data, params, self.headers.clone_snapshot(), id, child_store)
+    }
+    ServiceError.internal("no app dispatcher attached to context")
+  }
+}

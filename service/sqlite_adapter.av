@@ -1,0 +1,351 @@
+// SQLite-backed ServicePort using Avant's vendored `std.sqlite` (zero external deps).
+// Uses a file-backed WAL database + Mutex-serialized writes so `const class SqliteAdapter`
+// is 100% thread-safe across `std.http` worker loops and `spawn` tasks.
+
+import core.json_codec
+import core.types { AnyData, Record, dig, empty_record }
+import schema.schema { Schema }
+import service.adapter { ServicePort }
+import service.context { RuleContext }
+import service.error { ServiceError }
+import service.query { SortKey, TypedCondition }
+import std.sqlite
+import std.sync
+import std.time
+
+fn open_table_db(db_path: String, table: String): sqlite.Db | ServiceError {
+  db = if d = sqlite.open(db_path) { d } else e { return ServiceError.internal("sqlite open: ${e.message()}") }
+  _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
+  switch db.exec("CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL)") {
+    case e: sqlite.SqliteError {
+      _ = db.close()
+      return ServiceError.internal("sqlite init: ${e.message()}")
+    }
+    else { }
+  }
+  db
+}
+
+fn cmp_sqlite_any(a: AnyData, b: AnyData): Int {
+  switch a {
+    case na: Int {
+      switch b {
+        case nb: Int {
+          if na < nb { return -1 }
+          if na > nb { return 1 }
+          return 0
+        }
+        case fb: Float64 {
+          fa = na.to_f()
+          if fa < fb { return -1 }
+          if fa > fb { return 1 }
+          return 0
+        }
+        else { return 0 }
+      }
+    }
+    case sa: String {
+      switch b {
+        case sb: String {
+          if sa < sb { return -1 }
+          if sa > sb { return 1 }
+          return 0
+        }
+        else { return 0 }
+      }
+    }
+    else { return 0 }
+  }
+}
+
+fn sqlite_cond_matches(rec: Record, field: String, cond: TypedCondition): Bool {
+  actual: AnyData = if v = dig(rec, field) { v } else { nil }
+  switch cond.op {
+    case eq { cmp_sqlite_any(actual, cond.val) == 0 }
+    case ne { cmp_sqlite_any(actual, cond.val) != 0 }
+    case gt { cmp_sqlite_any(actual, cond.val) > 0 }
+    case gte { cmp_sqlite_any(actual, cond.val) >= 0 }
+    case lt { cmp_sqlite_any(actual, cond.val) < 0 }
+    case lte { cmp_sqlite_any(actual, cond.val) <= 0 }
+    else { true }
+  }
+}
+
+fn sort_sqlite_records(rs: Array(Record), keys: Array(SortKey)) {
+  if keys.size == 0 || rs.size <= 1 { return }
+  for i in 1..rs.size {
+    cur = rs[i]
+    j = i - 1
+    while j >= 0 {
+      cmp = 0
+      for sk in keys {
+        va: AnyData = if v = dig(rs[j], sk.field) { v } else { nil }
+        vb: AnyData = if v = dig(cur, sk.field) { v } else { nil }
+        c = cmp_sqlite_any(va, vb)
+        if c != 0 {
+          cmp = if sk.dir < 0 { -c } else { c }
+          break
+        }
+      }
+      if cmp <= 0 { break }
+      rs[j + 1] = rs[j]
+      j -= 1
+    }
+    rs[j + 1] = cur
+  }
+}
+
+fn project_sqlite(r: Record, select: Array(String)): Record {
+  if select.size == 0 { return r }
+  out = empty_record()
+  if idv = r.get("id") { out["id"] = idv }
+  for f in select {
+    if r.has(f) {
+      if v = r.get(f) { out[f] = v } else { out[f] = nil }
+    }
+  }
+  out
+}
+
+pub const class SqliteAdapter {
+  pub db_path: String
+  pub table: String
+  pub schema_opt: Schema?
+  unique_fields: Array(String)
+  write_mu: sync.Mutex(Int)
+
+  pub fn self.create_new(db_path: String, table: String, schema: Schema? = nil): SqliteAdapter | ServiceError {
+    db = open_table_db(db_path, table)?
+    _ = db.close()
+    uf: Array(String) = if sc = schema { sc.unique_fields } else { [] }
+    SqliteAdapter.new(db_path, table, schema, uf, sync.Mutex(Int).new(0))
+  }
+
+  fn initialize(self.db_path, self.table, self.schema_opt, self.unique_fields, self.write_mu) {
+  }
+
+  fn check_unique_db(db: sqlite.Db, candidate: Record, ignore_id: String): ServiceError? {
+    if self.unique_fields.size == 0 {
+      return nil
+    }
+    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else _ { return nil }
+    defer stmt.close()
+    while true {
+      has_row = if b = stmt.step() { b } else _ { false }
+      if !has_row { break }
+      rid = "${stmt.col_int(0)}"
+      if rid == ignore_id { continue }
+      if existing = json_codec.decode_record(stmt.col_text(1)) {
+        for uf in self.unique_fields {
+          if cv = dig(candidate, uf) {
+            if ev = dig(existing, uf) {
+              if cmp_sqlite_any(cv, ev) == 0 {
+                det: Record = [uf: "already exists"]
+                return ServiceError.unprocessable("Duplicate value for '${uf}'", det)
+              }
+            }
+          }
+        }
+      } else _ { }
+    }
+    nil
+  }
+
+  pub fn find(ctx: RuleContext): Array(Record) | ServiceError {
+    q = ctx.query()
+    filters = q.typed_filters(self.schema_opt)?
+    db = open_table_db(self.db_path, self.table)?
+    defer db.close()
+    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else e { return ServiceError.internal(e.message()) }
+    defer stmt.close()
+    matched: Array(Record) = []
+    while true {
+      has_row = if b = stmt.step() { b } else _ { false }
+      if !has_row { break }
+      rid = "${stmt.col_int(0)}"
+      if rec = json_codec.decode_record(stmt.col_text(1)) {
+        rec["id"] = rid
+        ok = true
+        for field in filters.keys() {
+          for cond in filters.get(field) ?? [] {
+            if !sqlite_cond_matches(rec, field, cond) {
+              ok = false
+              break
+            }
+          }
+          if !ok { break }
+        }
+        if ok { matched.push(rec) }
+      } else _ { }
+    }
+    sort_sqlite_records(matched, q.sort)
+    start = q.skip ?? 0
+    if start >= matched.size { return [] }
+    stop = matched.size
+    if lim = q.limit {
+      if start + lim < stop { stop = start + lim }
+    }
+    out: Array(Record) = []
+    for i in start..stop {
+      out.push(project_sqlite(matched[i], q.select))
+    }
+    out
+  }
+
+  pub fn get(ctx: RuleContext): Record? | ServiceError {
+    id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    id_num = id_str.to_i() ?? return nil
+    db = open_table_db(self.db_path, self.table)?
+    defer db.close()
+    stmt = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else e { return ServiceError.internal(e.message()) }
+    defer stmt.close()
+    _ = stmt.bind_int(1, id_num)
+    has_row = if b = stmt.step() { b } else _ { false }
+    if !has_row { return nil }
+    if rec = json_codec.decode_record(stmt.col_text(0)) {
+      rec["id"] = id_str
+      return rec
+    } else _ {
+      return nil
+    }
+  }
+
+  pub fn create(ctx: RuleContext): Record | ServiceError {
+    raw_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
+    // Serialize writes via write_mu
+    new_id = self.write_mu.with (lock): Int {
+      _ = lock
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      defer db.close()
+      if cand = json_codec.decode_record(raw_json) {
+        if _ = self.check_unique_db(db, cand, "") {
+          return -422
+        }
+      } else _ { }
+      stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else _ { return -1 }
+      defer stmt.close()
+      _ = stmt.bind_text(1, raw_json)
+      _ = stmt.step()
+      db.last_insert_rowid()
+    }
+    if new_id == -422 {
+      return ServiceError.unprocessable("Duplicate unique value")
+    }
+    if new_id <= 0 {
+      return ServiceError.internal("sqlite insert failed")
+    }
+    out = if r = json_codec.decode_record(raw_json) { r } else _ { empty_record() }
+    out["id"] = "${new_id}"
+    out
+  }
+
+  pub fn update(ctx: RuleContext): Record | ServiceError {
+    id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    raw_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
+    rc = self.write_mu.with (lock): Int {
+      _ = lock
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      defer db.close()
+      if cand = json_codec.decode_record(raw_json) {
+        if _ = self.check_unique_db(db, cand, id_str) {
+          return -422
+        }
+      } else _ { }
+      stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return -1 }
+      defer stmt.close()
+      _ = stmt.bind_text(1, raw_json)
+      _ = stmt.bind_int(2, id_num)
+      _ = stmt.step()
+      db.changes()
+    }
+    if rc == -422 { return ServiceError.unprocessable("Duplicate unique value") }
+    if rc <= 0 { return ServiceError.not_found() }
+    out = if r = json_codec.decode_record(raw_json) { r } else _ { empty_record() }
+    out["id"] = id_str
+    out
+  }
+
+  pub fn patch(ctx: RuleContext): Record | ServiceError {
+    id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    delta_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
+    merged_json = self.write_mu.with (lock): String {
+      _ = lock
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return "ERR:500" }
+      defer db.close()
+      sel = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else _ { return "ERR:500" }
+      _ = sel.bind_int(1, id_num)
+      has_row = if b = sel.step() { b } else _ { false }
+      if !has_row {
+        _ = sel.close()
+        return "ERR:404"
+      }
+      existing_raw = sel.col_text(0)
+      _ = sel.close()
+      merged = if r = json_codec.decode_record(existing_raw) { r } else _ { empty_record() }
+      delta = if r = json_codec.decode_record(delta_json) { r } else _ { empty_record() }
+      if unset_v = delta.get("$unset") {
+        switch unset_v {
+          case uh: Hash(String, AnyData) {
+            for uk in uh.keys() {
+              if uk != "id" { merged.delete(uk) }
+            }
+          }
+          else { }
+        }
+      }
+      for k in delta.keys() {
+        if k == "id" || k == "$unset" { continue }
+        if v = delta.get(k) { merged[k] = v } else { merged[k] = nil }
+      }
+      if _ = self.check_unique_db(db, merged, id_str) {
+        return "ERR:422"
+      }
+      enc = if s = json_codec.encode_record(merged) { s } else _ { "{}" }
+      upd = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return "ERR:500" }
+      defer upd.close()
+      _ = upd.bind_text(1, enc)
+      _ = upd.bind_int(2, id_num)
+      _ = upd.step()
+      enc
+    }
+    if merged_json == "ERR:404" { return ServiceError.not_found() }
+    if merged_json == "ERR:422" { return ServiceError.unprocessable("Duplicate unique value") }
+    if merged_json == "ERR:500" { return ServiceError.internal("sqlite patch failed") }
+    out = if r = json_codec.decode_record(merged_json) { r } else _ { empty_record() }
+    out["id"] = id_str
+    out
+  }
+
+  pub fn remove(ctx: RuleContext): Void | ServiceError {
+    id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    rc = self.write_mu.with (lock): Int {
+      _ = lock
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      defer db.close()
+      stmt = if s = db.prepare("DELETE FROM ${self.table} WHERE id = ?1") { s } else _ { return -1 }
+      defer stmt.close()
+      _ = stmt.bind_int(1, id_num)
+      _ = stmt.step()
+      db.changes()
+    }
+    if rc <= 0 { return ServiceError.not_found() }
+    return
+  }
+
+  pub fn to_port: ServicePort {
+    a = self
+    ServicePort.new(
+      a.schema_opt,
+      (ctx: RuleContext): Array(Record) | ServiceError { a.find(ctx) },
+      (ctx: RuleContext): Record? | ServiceError { a.get(ctx) },
+      (ctx: RuleContext): Record | ServiceError { a.create(ctx) },
+      (ctx: RuleContext): Record | ServiceError { a.update(ctx) },
+      (ctx: RuleContext): Record | ServiceError { a.patch(ctx) },
+      (ctx: RuleContext): Void | ServiceError { return a.remove(ctx) },
+      (): Void | ServiceError { return }
+    )
+  }
+}

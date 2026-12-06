@@ -1,0 +1,816 @@
+// All 8 built-in Alumna rules:
+// 1. validate   2. timestamp   3. cors   4. logger
+// 5. rate_limit 6. cache       7. session 8. jwt (HS256)
+
+import core.json_codec
+import core.types { AnyData, Record, dig_int, dig_str, empty_record }
+import rule.engine { Rule }
+import schema.schema { Schema }
+import service.context { Cookie, RuleContext, SameSite, ServiceResult, ascii_lower }
+import service.error { ServiceError }
+import store.cache { CachePort }
+import store.error { StoreError }
+import std.base64
+import std.crypto
+import std.random
+import std.sync
+import std.time
+
+// ---- 1. Validate ----
+
+pub fn validate(schema: Schema): Rule {
+  (ctx: RuleContext): ServiceError? {
+    errs = schema.validate(ctx.data, ctx.method)
+    if errs.size == 0 {
+      return nil
+    }
+    details = empty_record()
+    for e in errs {
+      details[e.field] = e.msg
+    }
+    ServiceError.unprocessable("Validation failed", details)
+  }
+}
+
+// ---- 2. Timestamp ----
+
+pub fn timestamp(fields: Array(String)): Rule {
+  fs: Array(String) = []
+  for f in fields { fs.push(f) }
+  (ctx: RuleContext): ServiceError? {
+    now = time.now()
+    for f in fs {
+      ctx.data[f] = now
+    }
+    nil
+  }
+}
+
+// ---- 3. CORS ----
+
+fn normalize_origin(s: String): String {
+  t = ascii_lower(s.strip())
+  if t.size > 1 && t[t.size - 1] == 47 {
+    return t[..(t.size - 1)]
+  }
+  t
+}
+
+fn join_strings(items: Array(String), sep: String): String {
+  buf = Buf.new()
+  for i, it in items {
+    if i > 0 { buf.push_str(sep) }
+    buf.push_str(it)
+  }
+  buf.to_s()
+}
+
+pub fn cors(
+  origins: Array(String) = ["*"],
+  methods: Array(String) = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  headers: Array(String) = ["Content-Type", "Authorization"],
+  credentials: Bool = false,
+  max_age: Int = 86400
+): Rule {
+  wildcard = false
+  allowed: Array(String) = []
+  for o in origins {
+    n = normalize_origin(o)
+    if n == "*" {
+      wildcard = true
+    } else {
+      allowed.push(n)
+    }
+  }
+  if credentials && wildcard {
+    panic("CORS: credentials: true cannot be combined with wildcard origin '*'")
+  }
+  methods_hdr = join_strings(methods, ", ")
+  headers_hdr = join_strings(headers, ", ")
+  max_age_hdr = "${max_age}"
+
+  (ctx: RuleContext): ServiceError? {
+    raw_origin = ctx.headers.get("origin") ?? return nil
+    norm = normalize_origin(raw_origin)
+    matched = wildcard
+    if !matched {
+      for a in allowed {
+        if a == norm {
+          matched = true
+          break
+        }
+      }
+    }
+    if !matched {
+      return nil
+    }
+    if wildcard {
+      ctx.http.set_header("Access-Control-Allow-Origin", "*")
+    } else {
+      ctx.http.set_header("Access-Control-Allow-Origin", raw_origin)
+      ctx.http.set_header("Vary", "Origin")
+    }
+    if credentials {
+      ctx.http.set_header("Access-Control-Allow-Credentials", "true")
+    }
+    if ctx.method == :options {
+      if _ = ctx.headers.get("access-control-request-method") {
+        ctx.http.set_header("Access-Control-Allow-Methods", methods_hdr)
+        ctx.http.set_header("Access-Control-Allow-Headers", headers_hdr)
+        ctx.http.set_header("Access-Control-Max-Age", max_age_hdr)
+        ctx.http.status = 204
+        ctx.set_record(empty_record())
+      }
+    }
+    nil
+  }
+}
+
+// ---- 4. Logger ----
+
+pub fn logger(sink: fn(String)): Rule {
+  (ctx: RuleContext): ServiceError? {
+    if ctx.phase == :before {
+      ctx.store["alumna.t0"] = now_us()
+      return nil
+    }
+    t0 = dig_int(ctx.store, "alumna.t0") ?? now_us()
+    elapsed_us = now_us() - t0
+    tenths = elapsed_us / 100
+    whole = tenths / 10
+    frac = tenths % 10
+    status = if st = ctx.http.status {
+      st
+    } else if err = ctx.error {
+      err.status
+    } else {
+      200
+    }
+    full_path = if id = ctx.id { "${ctx.path}/${id}" } else { ctx.path }
+    (sink)("${ctx.remote_ip} \"${ctx.http_method} ${full_path}\" ${status} ${whole}.${frac}ms")
+    nil
+  }
+}
+
+// ---- 5. Rate Limiter ----
+
+pub struct RateHit {
+  pub count: Int
+  pub reset_unix: Int
+}
+
+pub const class RateLimitStorePort {
+  pub hit_fn: fn(String, Int): RateHit | StoreError
+
+  pub fn initialize(self.hit_fn) {
+  }
+
+  pub fn hit(key: String, window_sec: Int): RateHit | StoreError {
+    (self.hit_fn)(key, window_sec)
+  }
+}
+
+struct RateEntry {
+  pub count: Int
+  pub deadline_ms: Int
+  pub reset_unix: Int
+}
+
+class RateState {
+  pub entries: Hash(String, RateEntry) = Hash(String, RateEntry).new()
+  pub ops: Int = 0
+  pub cleanup_every: Int
+
+  pub fn initialize(self.cleanup_every) {
+  }
+
+  pub fn maybe_prune(now: Int) {
+    self.ops += 1
+    if self.ops < self.cleanup_every {
+      return
+    }
+    self.ops = 0
+    dead: Array(String) = []
+    for k in self.entries.keys() {
+      if ent = self.entries.get(k) {
+        if now >= ent.deadline_ms {
+          dead.push(k)
+        }
+      }
+    }
+    for k in dead {
+      self.entries.delete(k)
+    }
+  }
+}
+
+pub const class MemoryRateLimitStore {
+  state: sync.Mutex(RateState)
+
+  pub fn self.create_new(cleanup_every: Int = 1024): MemoryRateLimitStore {
+    MemoryRateLimitStore.new(sync.Mutex(RateState).new(RateState.new(cleanup_every)))
+  }
+
+  fn initialize(self.state) {
+  }
+
+  pub fn hit(key: String, window_sec: Int): RateHit | StoreError {
+    now = now_ms()
+    wall_reset = time.now().sec + window_sec
+    win_ms = window_sec * 1000
+    self.state.with (st): RateHit {
+      st.maybe_prune(now)
+      if ent = st.entries.get(key) {
+        if now < ent.deadline_ms {
+          nxt = ent.count + 1
+          st.entries[key] = RateEntry { count: nxt, deadline_ms: ent.deadline_ms, reset_unix: ent.reset_unix }
+          return RateHit { count: nxt, reset_unix: ent.reset_unix }
+        }
+      }
+      st.entries[key] = RateEntry { count: 1, deadline_ms: now + win_ms, reset_unix: wall_reset }
+      RateHit { count: 1, reset_unix: wall_reset }
+    }
+  }
+
+  pub fn to_port: RateLimitStorePort {
+    s = self
+    RateLimitStorePort.new((k: String, w: Int): RateHit | StoreError { s.hit(k, w) })
+  }
+}
+
+pub fn rate_limit(
+  limit: Int = 100,
+  window_sec: Int = 60,
+  store: RateLimitStorePort = MemoryRateLimitStore.create_new().to_port(),
+  key_fn: fn(RuleContext): String = (ctx: RuleContext): String { ctx.remote_ip }
+): Rule {
+  (ctx: RuleContext): ServiceError? {
+    if ctx.http_method == "OPTIONS" {
+      return nil
+    }
+    k = (key_fn)(ctx)
+    if hit = store.hit(k, window_sec) {
+      rem = limit - hit.count
+      if rem < 0 { rem = 0 }
+      if rem > limit { rem = limit }
+      ctx.http.set_header("X-RateLimit-Limit", "${limit}")
+      ctx.http.set_header("X-RateLimit-Remaining", "${rem}")
+      ctx.http.set_header("X-RateLimit-Reset", "${hit.reset_unix}")
+      if hit.count > limit {
+        return ServiceError.too_many_requests()
+      }
+      return nil
+    } else _ {
+      return ServiceError.internal("rate limit store unavailable")
+    }
+  }
+}
+
+// ---- 6. Cache ----
+
+fn has_provider(list: Array(String), p: String): Bool {
+  for x in list {
+    if x == p { return true }
+  }
+  false
+}
+
+fn cache_get_key(path: String, id: String): String { "alumna:get:${path}:${id}" }
+fn cache_fgen_key(path: String): String { "alumna:fgen:${path}" }
+fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path}:${fp}" }
+
+fn read_fgen(port: CachePort, path: String): Int | StoreError {
+  switch port.get(cache_fgen_key(path)) {
+    case e: StoreError { e }
+    case raw: Bytes {
+      if s = String.from_utf8(raw) {
+        return s.to_i() ?? 0
+      }
+      0
+    }
+    case nil { 0 }
+  }
+}
+
+pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["internal"]): Rule {
+  if ttl_ms <= 0 {
+    panic("Alumna cache ttl_ms must be > 0")
+  }
+  skips: Array(String) = []
+  for p in skip_providers { skips.push(p) }
+
+  (ctx: RuleContext): ServiceError? {
+    if ctx.phase == :before {
+      if has_provider(skips, ctx.provider) {
+        return nil
+      }
+      if ctx.method == :get {
+        if id = ctx.id {
+          gk = cache_get_key(ctx.path, id)
+          switch port.get(gk) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            case bs: Bytes {
+              if txt = String.from_utf8(bs) {
+                if rec = json_codec.decode_record(txt) {
+                  ctx.store["alumna.cache.hit"] = true
+                  ctx.set_record(rec)
+                  return nil
+                } else _ {
+                  _ = port.delete(gk)
+                }
+              }
+            }
+            case nil { }
+          }
+        }
+      } else if ctx.method == :find {
+        gen = switch read_fgen(port, ctx.path) {
+          case StoreError { return ServiceError.internal("cache store error") }
+          case g: Int { g }
+        }
+        ctx.store["alumna.cache.fgen"] = gen
+        fk = cache_find_key(gen, ctx.path, ctx.query().fingerprint())
+        switch port.get(fk) {
+          case StoreError { return ServiceError.internal("cache store error") }
+          case bs: Bytes {
+            if txt = String.from_utf8(bs) {
+              if list = json_codec.decode_records(txt) {
+                ctx.store["alumna.cache.hit"] = true
+                ctx.set_records(list)
+                return nil
+              } else _ {
+                _ = port.delete(fk)
+              }
+            }
+          }
+          case nil { }
+        }
+      }
+      return nil
+    }
+
+    // After phase
+    if ctx.method.is_mutate() {
+      switch port.incr(cache_fgen_key(ctx.path)) {
+        case StoreError { return ServiceError.internal("cache store error") }
+        else { }
+      }
+      if ctx.method == :remove {
+        if id = ctx.id {
+          switch port.delete(cache_get_key(ctx.path, id)) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            else { }
+          }
+        }
+      } else if ctx.result.kind == :record {
+        rid = ctx.id ?? (dig_str(ctx.result.rec, "id") ?? "")
+        if rid.size > 0 {
+          if enc = json_codec.encode_record(ctx.result.rec) {
+            switch port.set(cache_get_key(ctx.path, rid), enc.bytes, ttl_ms) {
+              case StoreError { return ServiceError.internal("cache store error") }
+              else { }
+            }
+          } else _ { }
+        }
+      }
+      return nil
+    }
+
+    if has_provider(skips, ctx.provider) {
+      return nil
+    }
+    if ctx.store.has("alumna.cache.hit") {
+      return nil
+    }
+    if ctx.method == :get && ctx.result.kind == :record {
+      if id = ctx.id {
+        if enc = json_codec.encode_record(ctx.result.rec) {
+          switch port.set_nx(cache_get_key(ctx.path, id), enc.bytes, ttl_ms) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            else { }
+          }
+        } else _ { }
+      }
+    } else if ctx.method == :find && ctx.result.kind == :list {
+      observed = dig_int(ctx.store, "alumna.cache.fgen") ?? 0
+      cur_gen = switch read_fgen(port, ctx.path) {
+        case StoreError { return ServiceError.internal("cache store error") }
+        case g: Int { g }
+      }
+      if cur_gen == observed {
+        fk = cache_find_key(observed, ctx.path, ctx.query().fingerprint())
+        if enc = json_codec.encode_records(ctx.result.list) {
+          switch port.set_nx(fk, enc.bytes, ttl_ms) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            else { }
+          }
+        } else _ { }
+      }
+    }
+    nil
+  }
+}
+
+// ---- 7. Session & Cookie Scanner ----
+
+pub fn cookie_value(header: String, name: String): String? {
+  i = 0
+  n = header.size
+  while i < n {
+    while i < n && (header[i] == 32 || header[i] == 9 || header[i] == 59) {
+      i += 1
+    }
+    start = i
+    eq = -1
+    while i < n && header[i] != 59 {
+      if eq < 0 && header[i] == 61 {
+        eq = i
+      }
+      i += 1
+    }
+    if eq > start {
+      k = header[start..eq]
+      if k == name {
+        return header[(eq + 1)..i]
+      }
+    }
+  }
+  nil
+}
+
+pub const class SessionStorePort {
+  pub default_ttl_sec: Int
+  pub get_fn: fn(String): String? | StoreError
+  pub set_fn: fn(String, String, Int): Void | StoreError
+  pub delete_fn: fn(String): Void | StoreError
+
+  pub fn initialize(self.default_ttl_sec, self.get_fn, self.set_fn, self.delete_fn) {
+  }
+
+  pub fn new_id: String {
+    random.bytes(32).to_base64_url()
+  }
+}
+
+struct SessionEntry {
+  pub payload: String
+  pub deadline_ms: Int
+}
+
+class SessionState {
+  pub entries: Hash(String, SessionEntry) = Hash(String, SessionEntry).new()
+  pub ops: Int = 0
+  pub cleanup_every: Int
+
+  pub fn initialize(self.cleanup_every) {
+  }
+
+  pub fn maybe_prune(now: Int) {
+    self.ops += 1
+    if self.ops < self.cleanup_every { return }
+    self.ops = 0
+    dead: Array(String) = []
+    for k in self.entries.keys() {
+      if ent = self.entries.get(k) {
+        if now >= ent.deadline_ms { dead.push(k) }
+      }
+    }
+    for k in dead { self.entries.delete(k) }
+  }
+}
+
+pub const class MemorySessionStore {
+  pub default_ttl_sec: Int
+  state: sync.Mutex(SessionState)
+
+  pub fn self.create_new(default_ttl_sec: Int = 86400, cleanup_every: Int = 1024): MemorySessionStore {
+    MemorySessionStore.new(default_ttl_sec, sync.Mutex(SessionState).new(SessionState.new(cleanup_every)))
+  }
+
+  fn initialize(self.default_ttl_sec, self.state) {
+  }
+
+  pub fn get(id: String): String? | StoreError {
+    now = now_ms()
+    self.state.with (st): String? {
+      st.maybe_prune(now)
+      if ent = st.entries.get(id) {
+        if now >= ent.deadline_ms {
+          st.entries.delete(id)
+          return nil
+        }
+        return ent.payload
+      }
+      nil
+    }
+  }
+
+  pub fn set(id: String, payload: String, ttl_sec: Int): Void | StoreError {
+    now = now_ms()
+    self.state.with (st) {
+      st.maybe_prune(now)
+      st.entries[id] = SessionEntry { payload: payload, deadline_ms: now + ttl_sec * 1000 }
+    }
+    return
+  }
+
+  pub fn delete(id: String): Void | StoreError {
+    self.state.with (st) {
+      st.entries.delete(id)
+    }
+    return
+  }
+
+  pub fn to_port: SessionStorePort {
+    s = self
+    SessionStorePort.new(
+      s.default_ttl_sec,
+      (id: String): String? | StoreError { s.get(id) },
+      (id: String, p: String, ttl: Int): Void | StoreError { return s.set(id, p, ttl) },
+      (id: String): Void | StoreError { return s.delete(id) }
+    )
+  }
+}
+
+pub const class Session {
+  pub store: SessionStorePort
+  pub cookie_name: String
+  pub store_key: String
+  pub required: Bool
+  pub skip_providers: Array(String)
+  pub http_only: Bool
+  pub secure: Bool
+  pub same_site: SameSite
+  pub path: String
+  pub domain: String
+
+  pub fn self.create_new(
+    store: SessionStorePort = MemorySessionStore.create_new().to_port(),
+    cookie_name: String = "alumna.sid",
+    store_key: String = "session",
+    required: Bool = true,
+    skip_providers: Array(String) = ["internal", "local"],
+    http_only: Bool = true,
+    secure: Bool = false,
+    same_site: SameSite = :lax,
+    path: String = "/",
+    domain: String = ""
+  ): Session {
+    if cookie_name.size == 0 {
+      panic("Session cookie_name cannot be empty")
+    }
+    if same_site == :none && !secure {
+      panic("Session same_site: :none requires secure: true")
+    }
+    Session.new(store, cookie_name, store_key, required, skip_providers, http_only, secure, same_site, path, domain)
+  }
+
+  fn initialize(
+    self.store,
+    self.cookie_name,
+    self.store_key,
+    self.required,
+    self.skip_providers,
+    self.http_only,
+    self.secure,
+    self.same_site,
+    self.path,
+    self.domain
+  ) {
+  }
+
+  pub fn rule: Rule {
+    sess = self
+    (ctx: RuleContext): ServiceError? {
+      if ctx.http_method == "OPTIONS" || has_provider(sess.skip_providers, ctx.provider) {
+        return nil
+      }
+      hdr = ctx.headers.get("cookie") ?? ""
+      sid = cookie_value(hdr, sess.cookie_name) ?? ""
+      if sid.size == 0 {
+        if sess.required {
+          return ServiceError.unauthorized("Missing session")
+        }
+        return nil
+      }
+      switch (sess.store.get_fn)(sid) {
+        case StoreError { return ServiceError.internal("session store error") }
+        case nil { return ServiceError.unauthorized("Invalid or expired session") }
+        case raw: String {
+          if rec = json_codec.decode_record(raw) {
+            ctx.store[sess.store_key] = rec
+            ctx.store["alumna.sid"] = sid
+            return nil
+          } else _ {
+            return ServiceError.unauthorized("Corrupt session")
+          }
+        }
+      }
+    }
+  }
+
+  pub fn start(ctx: RuleContext, data: Record, ttl_sec: Int? = nil): String | ServiceError {
+    ttl = ttl_sec ?? self.store.default_ttl_sec
+    sid = self.store.new_id()
+    raw = if enc = json_codec.encode_record(data) { enc } else _ { return ServiceError.internal("session encode failed") }
+    switch (self.store.set_fn)(sid, raw, ttl) {
+      case StoreError { return ServiceError.internal("session store error") }
+      else { }
+    }
+    ctx.http.add_cookie(Cookie {
+      name: self.cookie_name,
+      value: sid,
+      max_age: ttl,
+      path: self.path,
+      domain: self.domain,
+      http_only: self.http_only,
+      secure: self.secure,
+      same_site: self.same_site,
+    })
+    ctx.store[self.store_key] = data
+    ctx.store["alumna.sid"] = sid
+    sid
+  }
+
+  pub fn stop(ctx: RuleContext): Void | ServiceError {
+    sid = dig_str(ctx.store, "alumna.sid") ?? (cookie_value(ctx.headers.get("cookie") ?? "", self.cookie_name) ?? "")
+    if sid.size > 0 {
+      switch (self.store.delete_fn)(sid) {
+        case StoreError { return ServiceError.internal("session store error") }
+        else { }
+      }
+    }
+    ctx.http.add_cookie(Cookie {
+      name: self.cookie_name,
+      value: "",
+      max_age: 0,
+      path: self.path,
+      domain: self.domain,
+      http_only: self.http_only,
+      secure: self.secure,
+      same_site: self.same_site,
+    })
+    ctx.store.delete(self.store_key)
+    ctx.store.delete("alumna.sid")
+    return
+  }
+
+  pub fn rotate(ctx: RuleContext, data: Record, ttl_sec: Int? = nil): String | ServiceError {
+    old_sid = dig_str(ctx.store, "alumna.sid") ?? (cookie_value(ctx.headers.get("cookie") ?? "", self.cookie_name) ?? "")
+    if old_sid.size > 0 {
+      switch (self.store.delete_fn)(old_sid) {
+        case StoreError { return ServiceError.internal("session store error") }
+        else { }
+      }
+    }
+    self.start(ctx, data, ttl_sec)
+  }
+}
+
+// ---- 8. JWT (HS256) ----
+
+const jwt_header_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" // {"alg":"HS256","typ":"JWT"}
+
+pub fn jwt_encode(payload: Record, secret: String): String | ServiceError {
+  pjson = if s = json_codec.encode_record(payload) { s } else _ { return ServiceError.internal("jwt encode failed") }
+  pb64 = pjson.bytes.to_base64_url()
+  signing_input = "${jwt_header_b64}.${pb64}"
+  sig = crypto.hmac_sha256(secret.bytes, signing_input.bytes).to_base64_url()
+  "${signing_input}.${sig}"
+}
+
+pub fn jwt_verify(
+  token: String,
+  secret: String,
+  leeway: Int = 0,
+  iss: String? = nil,
+  aud: String? = nil
+): Record | ServiceError {
+  // Strictly 2 dots
+  d1 = -1
+  d2 = -1
+  for i in 0..token.size {
+    if token[i] == 46 {
+      if d1 < 0 {
+        d1 = i
+      } else if d2 < 0 {
+        d2 = i
+      } else {
+        return ServiceError.unauthorized("Malformed token")
+      }
+    }
+  }
+  if d1 <= 0 || d2 <= d1 + 1 || d2 >= token.size - 1 {
+    return ServiceError.unauthorized("Malformed token")
+  }
+  h_b64 = token[..d1]
+  p_b64 = token[(d1 + 1)..d2]
+  s_b64 = token[(d2 + 1)..]
+
+  h_bytes = if b = h_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Invalid token header") }
+  h_str = String.from_utf8(h_bytes) ?? return ServiceError.unauthorized("Invalid token header")
+  hdr = if r = json_codec.decode_record(h_str) { r } else _ { return ServiceError.unauthorized("Invalid token header") }
+  if (dig_str(hdr, "alg") ?? "") != "HS256" {
+    return ServiceError.unauthorized("Unsupported JWT algorithm")
+  }
+
+  sig_bytes = if b = s_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Invalid token signature") }
+  signing_input = token[..d2]
+  expected = crypto.hmac_sha256(secret.bytes, signing_input.bytes)
+  if !crypto.constant_time_eq(sig_bytes, expected) {
+    return ServiceError.unauthorized("Invalid token signature")
+  }
+
+  p_bytes = if b = p_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Invalid token payload") }
+  p_str = String.from_utf8(p_bytes) ?? return ServiceError.unauthorized("Invalid token payload")
+  claims = if r = json_codec.decode_record(p_str) { r } else _ { return ServiceError.unauthorized("Invalid token payload") }
+
+  now_sec = time.now().sec
+  if exp = dig_int(claims, "exp") {
+    if now_sec > exp + leeway {
+      return ServiceError.unauthorized("Token expired")
+    }
+  }
+  if nbf = dig_int(claims, "nbf") {
+    if now_sec + leeway < nbf {
+      return ServiceError.unauthorized("Token not yet valid")
+    }
+  }
+  if iat = dig_int(claims, "iat") {
+    if iat > now_sec + leeway {
+      return ServiceError.unauthorized("Token issued in the future")
+    }
+  }
+  if want_iss = iss {
+    if (dig_str(claims, "iss") ?? "") != want_iss {
+      return ServiceError.unauthorized("Invalid token issuer")
+    }
+  }
+  if want_aud = aud {
+    aud_ok = false
+    if av = claims.get("aud") {
+      switch av {
+        case s: String { aud_ok = s == want_aud }
+        case arr: Array(AnyData) {
+          for item in arr {
+            switch item {
+              case s: String {
+                if s == want_aud { aud_ok = true }
+              }
+              else { }
+            }
+          }
+        }
+        else { }
+      }
+    }
+    if !aud_ok {
+      return ServiceError.unauthorized("Invalid token audience")
+    }
+  }
+  claims
+}
+
+pub fn jwt_rule(
+  secret: String,
+  store_key: String = "jwt",
+  header: String = "Authorization",
+  scheme: String = "Bearer",
+  required: Bool = true,
+  skip_providers: Array(String) = ["internal", "local"],
+  leeway: Int = 0,
+  iss: String? = nil,
+  aud: String? = nil
+): Rule {
+  skips: Array(String) = []
+  for p in skip_providers { skips.push(p) }
+  scheme_low = ascii_lower(scheme)
+
+  (ctx: RuleContext): ServiceError? {
+    if ctx.http_method == "OPTIONS" || has_provider(skips, ctx.provider) {
+      return nil
+    }
+    raw_hdr = ctx.headers.get(header) ?? ""
+    if raw_hdr.size == 0 {
+      if required {
+        return ServiceError.unauthorized("Missing token")
+      }
+      return nil
+    }
+    tok = if scheme_low.size == 0 {
+      raw_hdr
+    } else {
+      prefix_len = scheme_low.size + 1
+      if raw_hdr.size <= prefix_len || raw_hdr[scheme_low.size] != 32 || ascii_lower(raw_hdr[..scheme_low.size]) != scheme_low {
+        return ServiceError.unauthorized("Invalid authorization scheme")
+      }
+      raw_hdr[prefix_len..]
+    }
+    if claims = jwt_verify(tok, secret, leeway, iss, aud) {
+      ctx.store[store_key] = claims
+      return nil
+    } else e {
+      return e
+    }
+  }
+}

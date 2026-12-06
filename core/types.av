@@ -1,0 +1,160 @@
+// Core dynamic value & record types for Alumna.
+// Avant's recursive type alias lets callers write nested literals like
+// `["name": "Ada", "tags": ["admin", "dev"]]` with zero macros.
+
+import std.time
+
+pub type AnyData = Nil | Bool | Int | Float64 | String | time.Time | Bytes | Array(AnyData) | Hash(String, AnyData)
+pub type Record = Hash(String, AnyData)
+
+pub fn empty_record: Record {
+  Hash(String, AnyData).new()
+}
+
+// Fast dot-path lookup into a Record (single probe when no '.', otherwise
+// zero-allocation slice-stepping across nested Records).
+pub fn dig(rec: Record, path: String): AnyData? {
+  if !path.contains(".") {
+    if rec.has(path) {
+      return rec.get(path)
+    }
+    return nil
+  }
+  cur: AnyData = rec
+  start = 0
+  i = 0
+  while i <= path.size {
+    if i == path.size || path[i] == 46 {
+      seg = path[start..i]
+      switch cur {
+        case h: Hash(String, AnyData) {
+          if !h.has(seg) {
+            return nil
+          }
+          if v = h.get(seg) {
+            cur = v
+          } else {
+            cur = nil
+          }
+        }
+        else {
+          return nil
+        }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  cur
+}
+
+pub fn dig_str(rec: Record, path: String): String? {
+  if v = dig(rec, path) {
+    switch v {
+      case s: String { return s }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_int(rec: Record, path: String): Int? {
+  if v = dig(rec, path) {
+    switch v {
+      case n: Int { return n }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_float(rec: Record, path: String): Float64? {
+  if v = dig(rec, path) {
+    switch v {
+      case f: Float64 { return f }
+      case n: Int { return n.to_f() }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_bool(rec: Record, path: String): Bool? {
+  if v = dig(rec, path) {
+    switch v {
+      case b: Bool { return b }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_time(rec: Record, path: String): time.Time? {
+  if v = dig(rec, path) {
+    switch v {
+      case t: time.Time { return t }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_bytes(rec: Record, path: String): Bytes? {
+  if v = dig(rec, path) {
+    switch v {
+      case b: Bytes { return b }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_record(rec: Record, path: String): Record? {
+  if v = dig(rec, path) {
+    switch v {
+      case h: Hash(String, AnyData) { return h }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn dig_array(rec: Record, path: String): Array(AnyData)? {
+  if v = dig(rec, path) {
+    switch v {
+      case a: Array(AnyData) { return a }
+      else { return nil }
+    }
+  }
+  nil
+}
+
+pub fn clone_any(v: AnyData): AnyData {
+  switch v {
+    case arr: Array(AnyData) {
+      out: Array(AnyData) = []
+      for item in arr {
+        out.push(clone_any(item))
+      }
+      out
+    }
+    case h: Hash(String, AnyData) {
+      clone_record(h)
+    }
+    else {
+      v
+    }
+  }
+}
+
+pub fn clone_record(r: Record): Record {
+  out = empty_record()
+  for k in r.keys() {
+    if v = r.get(k) {
+      out[k] = clone_any(v)
+    } else {
+      out[k] = nil
+    }
+  }
+  out
+}

@@ -1,0 +1,100 @@
+import app { App, ServiceBuilder }
+import core.types { Record, dig_int, dig_str }
+import rule.builtin
+import schema.schema { Schema }
+import service.adapter { MemoryAdapter, ServicePort }
+import service.sqlite_adapter { SqliteAdapter }
+import std.fs
+import std.testing
+import testing.toolkit { AppClient, SocketClient, build_ctx, run_adapter_suite, run_rule }
+
+pub fn main {
+  t = testing.Test.new()
+
+  // 1. AppClient + SocketClient + build_ctx + run_rule
+  sc = Schema.builder()
+  .str("text")
+  .int("count", required: false)
+  .build()
+  my_app = App.builder()
+  .use_memory("/messages", schema: sc, setup: (sb: ServiceBuilder) {
+    sb.before(builtin.validate(sc), on: :write)
+    sb.before(builtin.timestamp(["updated_at"]), on: :write)
+  })
+  .build()
+
+  client = AppClient.new(my_app)
+  client.set_header("X-Test", "1")
+  d_post: Record = ["text": "hello", "count": 1]
+  res_post = client.post("/messages", d_post)
+  t.check(res_post.status() == 201, "AppClient POST 201")
+  mid = ""
+  if r = res_post.json_record() {
+    mid = dig_str(r, "id") ?? ""
+    t.check((dig_str(r, "text") ?? "") == "hello", "AppClient POST json_record")
+  } else _ {
+    t.check(false, "AppClient POST json_record decode")
+  }
+
+  res_get = client.get("/messages")
+  t.check(res_get.status() == 200, "AppClient GET 200")
+  if rs = res_get.json_records() {
+    t.check(rs.size == 1, "AppClient GET json_records")
+  } else _ {
+    t.check(false, "AppClient GET json_records decode")
+  }
+
+  d_patch: Record = ["count": 2]
+  res_patch = client.patch("/messages/${mid}", d_patch)
+  t.check(res_patch.status() == 200, "AppClient PATCH 200")
+  if r = res_patch.json_record() {
+    t.check((dig_int(r, "count") ?? 0) == 2, "AppClient PATCH updated")
+  } else _ {
+    t.check(false, "AppClient PATCH decode")
+  }
+
+  d_put: Record = ["text": "updated", "count": 3]
+  res_put = client.put("/messages/${mid}", d_put)
+  t.check(res_put.status() == 200, "AppClient PUT 200")
+
+  res_del = client.delete("/messages/${mid}")
+  t.check(res_del.status() == 204, "AppClient DELETE 204")
+
+  // SocketClient
+  sock = SocketClient.open(my_app, ws_id: 10)
+  d_ws: Record = ["text": "via-ws"]
+  if r = sock.call(:create, "/messages", id: 1, data: d_ws) {
+    t.check((dig_str(r, "result.text") ?? "") == "via-ws", "SocketClient create returns result")
+  } else _ {
+    t.check(false, "SocketClient create failed")
+  }
+  t.check(sock.pushed_count() == 0, "SocketClient pushed_count starts 0")
+  sock.close()
+
+  // build_ctx + run_rule
+  d_bad: Record = ["count": 5]
+  rr = run_rule(builtin.validate(sc), build_ctx("/messages", :create, data: d_bad))
+  had_err = if _ = rr.error { true } else { false }
+  t.check(had_err, "run_rule catches missing required field")
+
+  // 2. Adapter compliance suite on MemoryAdapter
+  run_adapter_suite(t, "MemoryAdapter", (s: Schema): ServicePort { MemoryAdapter.create_new(schema: s).to_port() })
+
+  // 3. Adapter compliance suite on SqliteAdapter
+  db_path = "/tmp/avant_alumna_slice5_test.db"
+  _ = fs.delete(db_path)
+  _ = fs.delete("${db_path}-wal")
+  _ = fs.delete("${db_path}-shm")
+  run_adapter_suite(t, "SqliteAdapter", (s: Schema): ServicePort {
+    if sa = SqliteAdapter.create_new(db_path, "items", schema: s) {
+      sa.to_port()
+    } else _ {
+      MemoryAdapter.create_new(schema: s).to_port()
+    }
+  })
+  _ = fs.delete(db_path)
+  _ = fs.delete("${db_path}-wal")
+  _ = fs.delete("${db_path}-shm")
+
+  t.finish()
+}

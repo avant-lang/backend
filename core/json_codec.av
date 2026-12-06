@@ -1,0 +1,173 @@
+// JSON encoder & decoder for Alumna's AnyData and Record types.
+// Uses std.json (yyjson) for decoding and fast Buf streaming for encoding.
+
+import core.types { AnyData, Record, empty_record }
+import std.json
+import std.time
+
+pub struct CodecError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+fn is_non_finite(v: Float64): Bool {
+  v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0
+}
+
+fn write_escaped_str(buf: Buf, s: String) {
+  buf.push_str(json.encode(s))
+}
+
+pub fn write_any(buf: Buf, v: AnyData): Void | CodecError {
+  switch v {
+    case nil {
+      buf.push_str("null")
+    }
+    case b: Bool {
+      if b {
+        buf.push_str("true")
+      } else {
+        buf.push_str("false")
+      }
+    }
+    case n: Int {
+      buf.push_str("${n}")
+    }
+    case f: Float64 {
+      if is_non_finite(f) {
+        return CodecError { msg: "non-finite float cannot be encoded as JSON" }
+      }
+      buf.push_str(json.encode(f))
+    }
+    case s: String {
+      write_escaped_str(buf, s)
+    }
+    case t: time.Time {
+      write_escaped_str(buf, t.iso())
+    }
+    case bs: Bytes {
+      buf.push_byte(91)
+      for i in 0..bs.size {
+        if i > 0 {
+          buf.push_byte(44)
+        }
+        buf.push_str("${bs[i]}")
+      }
+      buf.push_byte(93)
+    }
+    case arr: Array(AnyData) {
+      buf.push_byte(91)
+      for i, item in arr {
+        if i > 0 {
+          buf.push_byte(44)
+        }
+        write_any(buf, item)?
+      }
+      buf.push_byte(93)
+    }
+    case h: Hash(String, AnyData) {
+      buf.push_byte(123)
+      first = true
+      for k in h.keys() {
+        if !first {
+          buf.push_byte(44)
+        }
+        first = false
+        write_escaped_str(buf, k)
+        buf.push_byte(58)
+        if val = h.get(k) {
+          write_any(buf, val)?
+        } else {
+          buf.push_str("null")
+        }
+      }
+      buf.push_byte(125)
+    }
+  }
+  return
+}
+
+pub fn encode_any(v: AnyData): String | CodecError {
+  buf = Buf.new()
+  write_any(buf, v)?
+  buf.to_s()
+}
+
+pub fn encode_record(r: Record): String | CodecError {
+  encode_any(r)
+}
+
+pub fn encode_records(rs: Array(Record)): String | CodecError {
+  buf = Buf.new()
+  buf.push_byte(91)
+  for i, r in rs {
+    if i > 0 {
+      buf.push_byte(44)
+    }
+    write_any(buf, r)?
+  }
+  buf.push_byte(93)
+  buf.to_s()
+}
+
+fn from_json_value(v: json.JsonValue): AnyData {
+  switch v.kind {
+    case null { nil }
+    case bool { v.bool_val }
+    case int { v.int_val }
+    case float { v.f64_val }
+    case str { v.str_val }
+    case arr {
+      out: Array(AnyData) = []
+      for item in v.arr {
+        out.push(from_json_value(item))
+      }
+      out
+    }
+    case obj {
+      out = empty_record()
+      for k in v.members.keys() {
+        if sub = v.members.get(k) {
+          out[k] = from_json_value(sub)
+        }
+      }
+      out
+    }
+  }
+}
+
+pub fn decode_any(text: String): AnyData | CodecError {
+  if doc = json.Json.parse(text) {
+    return from_json_value(doc.to_value())
+  } else e {
+    return CodecError { msg: "Malformed JSON: ${e.message}" }
+  }
+}
+
+pub fn decode_record(text: String): Record | CodecError {
+  switch decode_any(text) {
+    case e: CodecError { e }
+    case h: Hash(String, AnyData) { h }
+    else { CodecError { msg: "Request body must be a JSON object" } }
+  }
+}
+
+pub fn decode_records(text: String): Array(Record) | CodecError {
+  switch decode_any(text) {
+    case e: CodecError { e }
+    case arr: Array(AnyData) {
+      out: Array(Record) = []
+      for item in arr {
+        switch item {
+          case h: Hash(String, AnyData) { out.push(h) }
+          else { return CodecError { msg: "Expected array of JSON objects" } }
+        }
+      }
+      out
+    }
+    else { CodecError { msg: "Expected JSON array" } }
+  }
+}

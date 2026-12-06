@@ -1,0 +1,124 @@
+import app { App, ServiceBuilder }
+import core.types { Record, dig_str }
+import rule.builtin
+import rule.engine { MethodScope, RuleSet }
+import service.context { HeadersView, ParamsView, RuleContext }
+import service.error { ServiceError }
+import std.http
+import std.testing
+import std.time
+import testing.toolkit { AppClient, build_ctx }
+
+pub fn main {
+  t = testing.Test.new()
+
+  // 1. HeadersView & ParamsView overlay + clone_snapshot + from_hash
+  hv = HeadersView.new(["x-a": "1"])
+  hv.set("X-B", "2")
+  hv_snap = hv.clone_snapshot()
+  t.check((hv_snap.get("x-a") ?? "") == "1" && (hv_snap.get("x-b") ?? "") == "2", "HeadersView clone_snapshot with overlay")
+
+  pv = ParamsView.from_hash(["k1": "v1", "k2": "v2"])
+  t.check((pv.get("k1") ?? "") == "v1", "ParamsView.from_hash get")
+  pv.set("k2", "v2_new")
+  pv.set("k3", "v3")
+  t.check((pv.get("k2") ?? "") == "v2_new" && (pv.get("k3") ?? "") == "v3", "ParamsView overlay get")
+  t.check(pv.entries().size == 3, "ParamsView entries merges overlay")
+  no_k = if _ = pv.get("missing") { false } else { true }
+  t.check(no_k, "ParamsView missing key nil")
+
+  // 2. RuleSet after_on / after_commit_on / on_error_on + after error + on_error override
+  rs = RuleSet.new()
+  scopes: Array(MethodScope) = [:create, :update]
+  noop = (ctx: RuleContext): ServiceError? { nil }
+  _ = rs.after_on(noop, scopes)
+  _ = rs.after_commit_on(noop, scopes)
+  _ = rs.on_error_on(noop, scopes)
+
+  my_app = App.builder()
+  .use_memory("/docs", setup: (sb: ServiceBuilder) {
+    sb.before_on(noop, scopes)
+    sb.after_on(noop, scopes)
+    sb.after_commit(noop, on: :create)
+    sb.after_commit_on(noop, scopes)
+    sb.on_error((ctx: RuleContext): ServiceError? {
+      ServiceError.unprocessable("transformed")
+    }, on: :create)
+    sb.after((ctx: RuleContext): ServiceError? {
+      if (dig_str(ctx.data, "fail_after") ?? "") == "1" {
+        return ServiceError.bad_request("after boom")
+      }
+      nil
+    }, on: :create)
+  })
+  .build()
+
+  c = AppClient.new(my_app)
+  d_fa: Record = ["fail_after": "1"]
+  r_fa = c.post("/docs", d_fa)
+  t.check(r_fa.status() == 422 && r_fa.body_text().contains("transformed"), "after error transformed by on_error")
+
+  // 3. HTTP router edge cases: 405, bad msgpack, Accept msgpack error, 413 payload too large
+  r_put_noid = c.request("PUT", "/docs", body: "{}".bytes, headers: [http.Header { name: "Content-Type", value: "application/json" }])
+  t.check(r_put_noid.status() == 405, "PUT without id -> 405")
+  r_pat_noid = c.request("PATCH", "/docs", body: "{}".bytes, headers: [http.Header { name: "Content-Type", value: "application/json" }])
+  t.check(r_pat_noid.status() == 405, "PATCH without id -> 405")
+  r_del_noid = c.request("DELETE", "/docs")
+  t.check(r_del_noid.status() == 405, "DELETE without id -> 405")
+  bad_mp_buf = Buf.new()
+  bad_mp_buf.push_byte(193)
+  r_bad_mp = c.request("POST", "/docs", body: bad_mp_buf.to_bytes(), headers: [
+    http.Header { name: "Content-Type", value: "application/msgpack" },
+    http.Header { name: "Accept", value: "application/msgpack" },
+  ])
+  t.check(r_bad_mp.status() == 400, "bad msgpack body -> 400")
+
+  small_app = App.builder().use_memory("/tiny").build()
+  _ = small_app
+  b = App.builder()
+  b.max_body_size = 4
+  _ = b.use_memory("/tiny")
+  c_tiny = AppClient.new(b.build())
+  r_big = c_tiny.request("POST", "/tiny", body: "{\"a\":\"12345\"}".bytes, headers: [http.Header { name: "Content-Type", value: "application/json" }])
+  t.check(r_big.status() == 413, "oversized body -> 413")
+
+  // 4. Builtin JWT claims (exp, nbf, iss, aud, malformed) + Session optional & stop
+  secret = "sec123"
+  now_s = time.now().unix_ms() / 1000
+  claims_ok: Record = ["sub": "u1", "iss": "alumna", "aud": "web", "exp": now_s + 3600, "nbf": now_s - 60]
+  if tok = builtin.jwt_encode(claims_ok, secret) {
+    if v = builtin.jwt_verify(tok, secret, iss: "alumna", aud: "web") {
+      t.check((dig_str(v, "sub") ?? "") == "u1", "jwt_verify with iss/aud/exp/nbf")
+    } else _ { t.check(false, "jwt_verify ok failed") }
+    if _ = builtin.jwt_verify(tok, secret, iss: "wrong") {
+      t.check(false, "jwt wrong issuer should fail")
+    } else _ { t.check(true, "jwt wrong issuer rejected") }
+    if _ = builtin.jwt_verify(tok, secret, aud: "wrong") {
+      t.check(false, "jwt wrong audience should fail")
+    } else _ { t.check(true, "jwt wrong audience rejected") }
+  } else _ { t.check(false, "jwt_encode ok failed") }
+
+  claims_exp: Record = ["sub": "u1", "exp": now_s - 10]
+  if tok_exp = builtin.jwt_encode(claims_exp, secret) {
+    if _ = builtin.jwt_verify(tok_exp, secret) { t.check(false, "expired jwt should fail") } else _ { t.check(true, "expired jwt rejected") }
+  } else _ { }
+
+  if _ = builtin.jwt_verify("not.a.valid.jwt.token", secret) { t.check(false, "malformed jwt") } else _ { t.check(true, "malformed jwt rejected") }
+
+  // Rate limit OPTIONS bypass
+  rl = builtin.rate_limit(limit: 1, window_sec: 60)
+  opt_ctx = RuleContext.new("/x", :options, http_method: "OPTIONS")
+  opt_err = (rl)(opt_ctx)
+  t.check(if _ = opt_err { false } else { true }, "rate_limit bypasses OPTIONS")
+
+  // Optional session + skip_providers
+  opt_sess = builtin.Session.create_new(required: false)
+  s_rule = opt_sess.rule()
+  s_ctx = build_ctx("/x", :find)
+  t.check(if _ = (s_rule)(s_ctx) { false } else { true }, "optional session passes without cookie")
+  int_ctx = RuleContext.new("/x", :find, provider: "internal")
+  req_sess = builtin.Session.create_new(required: true)
+  t.check(if _ = (req_sess.rule())(int_ctx) { false } else { true }, "session skips internal provider")
+
+  t.finish()
+}

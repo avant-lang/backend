@@ -1,0 +1,63 @@
+// Multi-service example with inter-service `ctx.call`, schema validation, and SQLite persistence.
+import app { App, ServiceBuilder }
+import core.types { dig_str }
+import rule.builtin
+import schema.schema { Schema }
+import service.context { RuleContext }
+import service.error { ServiceError }
+import service.sqlite_adapter { SqliteAdapter }
+import std.http
+
+pub fn main {
+  user_schema = Schema.builder()
+  .str("email", format: :email, unique: true)
+  .str("name", min_length: 1)
+  .build()
+
+  post_schema = Schema.builder()
+  .str("user_id")
+  .str("title", min_length: 1)
+  .str("body")
+  .build()
+
+  users_db = if sa = SqliteAdapter.create_new("alumna_demo.db", "users", schema: user_schema) {
+    sa.to_port()
+  } else e {
+    panic("sqlite users: ${e.message()}")
+  }
+
+  posts_db = if sa = SqliteAdapter.create_new("alumna_demo.db", "posts", schema: post_schema) {
+    sa.to_port()
+  } else e {
+    panic("sqlite posts: ${e.message()}")
+  }
+
+  // Verify referenced user exists via inter-service call before creating a post.
+  verify_author = (ctx: RuleContext): ServiceError? {
+    uid = dig_str(ctx.data, "user_id") ?? return ServiceError.bad_request("user_id required")
+    if _ = ctx.call("/users", :get, id: uid) {
+      return nil
+    } else _ {
+      return ServiceError.unprocessable("Referenced user does not exist")
+    }
+  }
+
+  my_app = App.builder()
+  .use_service("/users", users_db, setup: (sb: ServiceBuilder) {
+    sb.before(builtin.validate(user_schema), on: :write)
+  })
+  .use_service("/posts", posts_db, setup: (sb: ServiceBuilder) {
+    sb.before(builtin.validate(post_schema), on: :write)
+    sb.before(verify_author, on: :create)
+    sb.before(builtin.timestamp(["created_at"]), on: :create)
+  })
+  .build()
+
+  if srv = http.listen(3001, host: "127.0.0.1") {
+    _ = my_app.mount_server(srv)
+    print("Listening on http://127.0.0.1:3001")
+    srv.serve()
+  } else e {
+    print("listen failed: ${e.message}")
+  }
+}

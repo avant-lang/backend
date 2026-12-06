@@ -1,0 +1,220 @@
+import app { App, ServiceBuilder }
+import core.json_codec
+import core.msgpack
+import core.types { Record, dig_int, dig_str }
+import http.connections { MemoryConnections, PushSocket }
+import http.trust { TrustMode, parse_cidr, resolve_remote_ip }
+import rule.builtin { cors, jwt_encode, jwt_rule, timestamp }
+import rule.engine { MethodScope }
+import schema.schema { Schema }
+import service.context { HeadersView, RuleContext }
+import service.error { ServiceError }
+import std.http
+import std.sync
+import std.testing
+import std.time
+import std.ws
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("Trust / CIDR IPv4 & IPv6, Forwarded, X-Forwarded-For, X-Real-IP", () {
+    h = HeadersView.empty()
+    h.set("X-Forwarded-For", "203.0.113.5, 10.0.0.2")
+    c1 = parse_cidr("10.0.0.0/8") ?? panic("cidr")
+    c2 = parse_cidr("2001:db8::/32") ?? panic("cidr v6")
+    cidrs = [c1, c2]
+
+    t.check(resolve_remote_ip("10.0.0.1", h, :none, cidrs) == "10.0.0.1", "trust :none ignores xff")
+    t.check(resolve_remote_ip("10.0.0.1", h, :list, cidrs) == "203.0.113.5", "trust :list skips trusted proxy chain")
+    t.check(resolve_remote_ip("198.51.100.9", h, :list, cidrs) == "198.51.100.9", "untrusted peer ignores xff")
+    t.check(resolve_remote_ip("198.51.100.9", h, :all, cidrs) == "203.0.113.5", "trust :all picks leftmost")
+
+    hf = HeadersView.empty()
+    hf.set("Forwarded", "for=\"[2001:db8::99]:443\", for=10.0.0.7")
+    t.check(resolve_remote_ip("10.0.0.1", hf, :all, cidrs) == "2001:db8::99", "RFC 7239 Forwarded IPv6")
+
+    hri = HeadersView.empty()
+    hri.set("X-Real-IP", "192.0.2.44")
+    t.check(resolve_remote_ip("10.0.0.1", hri, :list, cidrs) == "192.0.2.44", "X-Real-IP fallback")
+    nil
+  })
+
+  t.test("MemoryConnections register, watch, send_topic, unwatch, close_all", () {
+    conns = MemoryConnections.create_new()
+    inbox = sync.Mutex(Array(String)).new([])
+    closed_cnt = sync.AtomicInt.new(0)
+    sock = PushSocket.new(
+      (msg: String) { inbox.with (arr) { arr.push(msg) } },
+      (bs: Bytes) { },
+      () { _ = closed_cnt.fetch_add(1) }
+    )
+    conns.register("c1", sock)
+    conns.watch("c1", "room:general")
+    t.check(conns.count() == 1, "1 connection registered")
+    t.check(conns.send_topic("room:general", "hello room") == 1, "send_topic delivered")
+    got = inbox.with (arr): String { if arr.size > 0 { return arr[0] } "" }
+    t.check(got == "hello room", "inbox received push")
+    conns.unwatch("c1", "room:general")
+    t.check(conns.send_topic("room:general", "silent") == 0, "unwatch stops delivery")
+    conns.close_all()
+    t.check(conns.count() == 0 && closed_cnt.load() == 1, "close_all closes and unregisters")
+    nil
+  })
+
+  t.test("In-process HTTP dispatch: JSON & MessagePack, CORS, inter-service ctx.call, errors", () {
+    msg_schema = Schema.builder()
+    .str("text", min_length: 1)
+    .time("created_at", required: false)
+    .build()
+    audit_schema = Schema.builder()
+    .str("action")
+    .build()
+
+    b = App.builder()
+    cors_scopes: Array(MethodScope) = [:all, :options]
+    _ = b.before_on(cors(origins: ["https://web.dev"]), cors_scopes)
+    _ = b.trust_proxies(:list, ["10.0.0.0/8"])
+    _ = b.use_memory("/audit", audit_schema)
+    _ = b.use_memory("/messages", msg_schema, (s: ServiceBuilder) {
+      _ = s.before(timestamp(["created_at"]), on: :create)
+      _ = s.validate_schema()
+      _ = s.after_commit((ctx) {
+        _ = ctx.call("/audit", :create, data: ["action": "msg_created"])
+        nil
+      }, on: :create)
+    })
+    my_app = b.build()
+
+    // 1. CORS preflight OPTIONS
+    opt_req = http.Request.build("OPTIONS", "/messages", headers: [
+      http.Header { name: "Origin", value: "https://web.dev" },
+      http.Header { name: "Access-Control-Request-Method", value: "POST" },
+    ])
+    opt_resp = my_app.handle_http(opt_req)
+    t.check(opt_resp.status == 204, "CORS preflight 204")
+
+    // 2. POST /messages (JSON) -> 201 + triggers after_commit ctx.call("/audit", :create)
+    post_req = http.Request.build(
+      "POST",
+      "/messages",
+      headers: [http.Header { name: "Content-Type", value: "application/json" }],
+      body: "{\"text\":\"hello alumna\"}".bytes,
+      peer: "10.0.0.1"
+    )
+    post_resp = my_app.handle_http(post_req)
+    t.check(post_resp.status == 201, "POST /messages 201")
+    t.check((post_resp.body_text() ?? "").contains("hello alumna"), "POST body echoed")
+
+    // 3. Verify inter-service ctx.call created audit entry
+    aud_resp = my_app.handle_http(http.Request.build("GET", "/audit"))
+    t.check(aud_resp.status == 200 && (aud_resp.body_text() ?? "").contains("msg_created"), "inter-service ctx.call created audit")
+
+    // 4. Content negotiation: MessagePack in & MessagePack out
+    mp_rec: Record = ["text": "binary hello"]
+    mp_body = msgpack.encode_record(mp_rec)
+    mp_req = http.Request.build(
+      "POST",
+      "/messages",
+      headers: [
+        http.Header { name: "Content-Type", value: "application/msgpack" },
+        http.Header { name: "Accept", value: "application/msgpack" },
+      ],
+      body: mp_body
+    )
+    mp_resp = my_app.handle_http(mp_req)
+    t.check(mp_resp.status == 201, "MessagePack POST 201")
+    if dec = msgpack.decode_record(mp_resp.body) {
+      t.check((dig_str(dec, "text") ?? "") == "binary hello", "MessagePack response decoded")
+    } else e {
+      t.check(false, e.message())
+    }
+
+    // 5. Validation 422, 404, 405
+    bad_req = http.Request.build("POST", "/messages", body: "{\"text\":\"\"}".bytes)
+    t.check(my_app.handle_http(bad_req).status == 422, "empty text 422")
+    t.check(my_app.handle_http(http.Request.build("GET", "/nope")).status == 404, "unknown service 404")
+    t.check(my_app.handle_http(http.Request.build("POST", "/messages/1")).status == 405, "POST with id 405")
+    nil
+  })
+
+  t.test("Live TCP HTTP + authenticated WebSocket RPC + interruptible App.every", () {
+    secret = "live-ws-secret"
+    ticks = sync.AtomicInt.new(0)
+    b = App.builder()
+    _ = b.before(jwt_rule(secret), on: :all)
+    _ = b.use_memory("/notes", Schema.builder().str("title").build(), (s: ServiceBuilder) {
+      _ = s.validate_schema()
+    })
+    _ = b.every(20, () { _ = ticks.fetch_add(1) })
+    live_app = b.build()
+
+    stop_ch = sync.Channel(Bool).new(1)
+    stop_flag = sync.AtomicBool.new(false)
+    done_ch = live_app.start_jobs(stop_ch, stop_flag)
+
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    srv_task = spawn {
+      if srv = http.listen(0, host: "127.0.0.1") {
+        _ = live_app.mount_server(srv)
+        port_ch.send(srv.port())
+        closer_ch.send(srv.closer())
+        srv.serve()
+      } else _ {
+        port_ch.send(0)
+      }
+      0
+    }
+
+    port = port_ch.recv() ?? 0
+    t.check(port > 0, "live server bound")
+    if port > 0 {
+      claims: Record = ["sub": "ada", "exp": time.now().sec + 60]
+      tok = if jt = jwt_encode(claims, secret) { jt } else _ { "" }
+
+      // Live HTTP with Bearer JWT
+      if r = http.request("POST", "http://127.0.0.1:${port}/notes", "{\"title\":\"first\"}", [
+        http.Header { name: "Authorization", value: "Bearer ${tok}" },
+        http.Header { name: "Content-Type", value: "application/json" },
+      ]) {
+        t.check(r.status == 201 && (r.body_text() ?? "").contains("first"), "live HTTP JWT POST 201")
+      } else e {
+        t.check(false, e.message)
+      }
+
+      // Live WebSocket RPC on arbitrary path with custom Authorization header (Avant v0.60.0!)
+      if wsc = ws.connect("ws://127.0.0.1:${port}/realtime", headers: [
+        http.Header { name: "Authorization", value: "Bearer ${tok}" },
+      ]) {
+        _ = wsc.send_text("{\"id\":1,\"method\":\"find\",\"path\":\"/notes\"}")
+        if msg = wsc.recv(2000) {
+          txt = msg.text() ?? ""
+          t.check(txt.contains("\"id\":1") && txt.contains("first"), "live WS RPC find succeeded")
+        } else _ {
+          t.check(false, "live WS recv failed")
+        }
+        wsc.close()
+      } else e {
+        t.check(false, e.message)
+      }
+
+      // Wait briefly so periodic job ticks at least once, then close immediately via stop_ch
+      _ = sync.Channel(Int).new(1).recv(45)
+      stop_flag.store(true)
+      stop_ch.close()
+      for i in 0..live_app.jobs.size {
+        _ = done_ch.recv(1000)
+      }
+      t.check(ticks.load() >= 1, "App.every ticked and stopped cleanly")
+
+      if closer = closer_ch.recv() {
+        closer.close()
+      }
+    }
+    _ = srv_task.join()
+    nil
+  })
+
+  t.finish()
+}

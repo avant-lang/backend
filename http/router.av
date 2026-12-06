@@ -1,0 +1,234 @@
+// HTTP Content Negotiation (JSON + MessagePack), Responder, Path/Method resolution,
+// and WebSocket RPC framing for Alumna.
+
+import core.json_codec
+import core.msgpack
+import core.types { AnyData, Record, empty_record }
+import schema.schema { ServiceMethod }
+import service.context { HeadersView, ParamsView, RuleContext, ServiceResult, ascii_lower }
+import service.error { ServiceError }
+import std.http
+
+pub enum SerializerKind {
+  json
+  msgpack
+
+  pub fn content_type: String {
+    switch self {
+      case json { "application/json" }
+      case msgpack { "application/msgpack" }
+    }
+  }
+}
+
+pub fn serializer_from_header(hdr: String?): SerializerKind? {
+  if raw = hdr {
+    low = ascii_lower(raw)
+    if low.contains("msgpack") {
+      return :msgpack
+    }
+    if low.contains("json") {
+      return :json
+    }
+  }
+  nil
+}
+
+pub fn decode_body(kind: SerializerKind, body: Bytes): Record | ServiceError {
+  if body.size == 0 {
+    return empty_record()
+  }
+  switch kind {
+    case json {
+      txt = String.from_utf8(body) ?? return ServiceError.bad_request("Request body is not valid UTF-8")
+      if r = json_codec.decode_record(txt) {
+        return r
+      } else e {
+        return ServiceError.bad_request(e.message())
+      }
+    }
+    case msgpack {
+      if r = msgpack.decode_record(body) {
+        return r
+      } else e {
+        return ServiceError.bad_request(e.message())
+      }
+    }
+  }
+}
+
+pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes {
+  switch kind {
+    case json {
+      if s = json_codec.encode_record(r) { return s.bytes } else _ { return "{}".bytes }
+    }
+    case msgpack {
+      return msgpack.encode_record(r)
+    }
+  }
+}
+
+pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes {
+  switch kind {
+    case json {
+      if s = json_codec.encode_records(rs) { return s.bytes } else _ { return "[]".bytes }
+    }
+    case msgpack {
+      return msgpack.encode_records(rs)
+    }
+  }
+}
+
+pub fn default_status_for(m: ServiceMethod): Int {
+  switch m {
+    case create { 201 }
+    case remove { 204 }
+    else { 200 }
+  }
+}
+
+pub fn write_error_response(err: ServiceError, out_kind: SerializerKind): http.Response {
+  body_rec: Record = ["error": err.msg]
+  if det = err.details {
+    body_rec["details"] = det
+  }
+  bs = encode_record_for(out_kind, body_rec)
+  http.Response.bytes(bs, err.status).header("Content-Type", out_kind.content_type())
+}
+
+pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response {
+  resp = if loc = ctx.http.location {
+    st = ctx.http.status ?? 302
+    http.Response.text("", st).header("Content-Type", "").header("Location", loc)
+  } else if err = ctx.error {
+    write_error_response(err, out_kind)
+  } else {
+    st = ctx.http.status ?? default_status_for(ctx.method)
+    if st == 204 || st == 304 {
+      http.Response.text("", st).header("Content-Type", "")
+    } else {
+      bs = switch ctx.result.kind {
+        case record { encode_record_for(out_kind, ctx.result.rec) }
+        case list { encode_records_for(out_kind, ctx.result.list) }
+        case empty {
+          ok_rec: Record = ["success": true]
+          encode_record_for(out_kind, ok_rec)
+        }
+      }
+      http.Response.bytes(bs, st).header("Content-Type", out_kind.content_type())
+    }
+  }
+
+  for k in ctx.http.headers.keys() {
+    if v = ctx.http.headers.get(k) {
+      resp = resp.header(k, v)
+    }
+  }
+  for ck in ctx.http.cookies {
+    resp = resp.header("Set-Cookie", ck.to_set_cookie_header())
+  }
+  resp
+}
+
+pub fn normalize_path(raw: String): String {
+  p = raw.strip()
+  if p.size == 0 {
+    return "/"
+  }
+  if p[0] != 47 {
+    p = "/${p}"
+  }
+  while p.size > 1 && p[p.size - 1] == 47 {
+    p = p[..(p.size - 1)]
+  }
+  p
+}
+
+pub struct ResolvedRoute {
+  pub service_path: String
+  pub resource_id: String?
+}
+
+// Resolves `/items` -> ("/items", nil) or `/items/42` -> ("/items", "42").
+pub fn resolve_route_path(raw_path: String, has_service: fn(String): Bool): ResolvedRoute? {
+  p = normalize_path(raw_path)
+  if (has_service)(p) {
+    return ResolvedRoute { service_path: p, resource_id: nil }
+  }
+  // Find first '/' after index 0
+  slash = -1
+  for i in 1..p.size {
+    if p[i] == 47 {
+      if slash >= 0 {
+        return nil // more than 2 segments
+      }
+      slash = i
+    }
+  }
+  if slash > 0 && slash + 1 < p.size {
+    base = p[..slash]
+    rid = p[(slash + 1)..]
+    if (has_service)(base) {
+      return ResolvedRoute { service_path: base, resource_id: rid }
+    }
+  }
+  nil
+}
+
+pub fn resolve_http_method(verb: String, has_id: Bool): ServiceMethod? {
+  if verb == "GET" {
+    return if has_id { :get } else { :find }
+  }
+  if verb == "POST" && !has_id { return :create }
+  if verb == "PUT" && has_id { return :update }
+  if verb == "PATCH" && has_id { return :patch }
+  if verb == "DELETE" && has_id { return :remove }
+  if verb == "OPTIONS" { return :options }
+  nil
+}
+
+pub fn parse_ws_method(name: String): ServiceMethod? {
+  if name == "find" { return :find }
+  if name == "get" { return :get }
+  if name == "create" { return :create }
+  if name == "update" { return :update }
+  if name == "patch" { return :patch }
+  if name == "remove" { return :remove }
+  nil
+}
+
+pub fn http_verb_for(m: ServiceMethod): String {
+  switch m {
+    case find { "GET" }
+    case get { "GET" }
+    case create { "POST" }
+    case update { "PUT" }
+    case patch { "PATCH" }
+    case remove { "DELETE" }
+    case options { "OPTIONS" }
+  }
+}
+
+pub fn headers_view_from_http(req: http.Request): HeadersView {
+  hs = req.headers()
+  m = Hash(String, String).new()
+  for i in 0..hs.count() {
+    k = hs.name_at(i) ?? ""
+    v = hs.value_at(i) ?? ""
+    if k.size > 0 {
+      m[ascii_lower(k)] = v
+    }
+  }
+  HeadersView.new(m)
+}
+
+pub fn params_view_from_http(req: http.Request): ParamsView {
+  ps = req.params()
+  arr: Array((String, String)) = []
+  for i in 0..ps.count() {
+    k = ps.name_at(i) ?? ""
+    v = ps.value_at(i) ?? ""
+    arr.push((k, v))
+  }
+  ParamsView.new(arr)
+}

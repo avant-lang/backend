@@ -1,0 +1,155 @@
+// Built-in and custom string format validators for Alumna schemas.
+// Uses Avant's typed `:name` enum shorthand (`:email`, `:object_id`, `:url`, `:uuid`).
+
+pub enum FormatKind {
+  none
+  email
+  object_id
+  url
+  uuid
+}
+
+pub const class CustomFormat {
+  pub name: String
+  pub check: fn(String): Bool
+  pub err_msg: String
+
+  pub fn initialize(self.name, self.check, self.err_msg) {
+  }
+}
+
+fn is_hex_byte(b: Int): Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn is_email_local_byte(b: Int): Bool {
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 37 || b == 43 || b == 45
+}
+
+fn is_domain_byte(b: Int): Bool {
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+pub fn is_email(s: String): Bool {
+  if s.size == 0 || s.size > 254 {
+    return false
+  }
+  at = -1
+  for i in 0..s.size {
+    if s[i] == 64 {
+      if at >= 0 {
+        return false
+      }
+      at = i
+    }
+  }
+  if at <= 0 || at >= s.size - 1 {
+    return false
+  }
+  for i in 0..at {
+    if !is_email_local_byte(s[i]) {
+      return false
+    }
+  }
+  domain = s[(at + 1)..]
+  if domain.size < 3 || domain[0] == 46 || domain[domain.size - 1] == 46 {
+    return false
+  }
+  last_dot = -1
+  for i in 0..domain.size {
+    b = domain[i]
+    if !is_domain_byte(b) {
+      return false
+    }
+    if b == 46 {
+      if i > 0 && domain[i - 1] == 46 {
+        return false
+      }
+      last_dot = i
+    }
+  }
+  if last_dot <= 0 || domain.size - last_dot - 1 < 2 {
+    return false
+  }
+  true
+}
+
+pub fn is_object_id(s: String): Bool {
+  if s.size != 24 {
+    return false
+  }
+  for i in 0..24 {
+    if !is_hex_byte(s[i]) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn is_url(s: String): Bool {
+  rest = if s.starts_with("https://") {
+    s[8..]
+  } else if s.starts_with("http://") {
+    s[7..]
+  } else {
+    return false
+  }
+  if rest.size == 0 {
+    return false
+  }
+  host_end = rest.size
+  for i in 0..rest.size {
+    b = rest[i]
+    if b <= 32 || b == 127 {
+      return false
+    }
+    if b == 47 || b == 63 || b == 35 {
+      if host_end == rest.size {
+        host_end = i
+      }
+    }
+  }
+  host = rest[..host_end]
+  if host.size == 0 || host[0] == 58 {
+    return false
+  }
+  true
+}
+
+pub fn is_uuid(s: String): Bool {
+  if s.size != 36 {
+    return false
+  }
+  for i in 0..36 {
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if s[i] != 45 {
+        return false
+      }
+    } else if !is_hex_byte(s[i]) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn check_format(kind: FormatKind, s: String): String? {
+  switch kind {
+    case none { return nil }
+    case email {
+      if is_email(s) { return nil }
+      return "must be a valid email"
+    }
+    case object_id {
+      if is_object_id(s) { return nil }
+      return "must be a valid ObjectId"
+    }
+    case url {
+      if is_url(s) { return nil }
+      return "must be a valid URL"
+    }
+    case uuid {
+      if is_uuid(s) { return nil }
+      return "must be a valid UUID"
+    }
+  }
+}
