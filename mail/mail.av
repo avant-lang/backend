@@ -126,6 +126,6 @@ pub const class MemoryMailer {
   }
 
   pub fn to_port: MailerPort {
-    MailerPort.new((mail: Mail): Void | MailError { return self.send(mail) })
+    MailerPort.new((mail: Mail): Void | MailError { self.send(mail) })
   }
 }
