@@ -193,10 +193,6 @@ pub fn encode_records(rs: Array(Record)): Bytes {
   buf.to_bytes()
 }
 
-struct Decoded {
-  pub val: AnyData
-}
-
 class Reader {
   pub data: Bytes
   pub pos: Int = 0
@@ -208,7 +204,6 @@ class Reader {
     if n < 0 || self.pos + n > self.data.size {
       return CodecError { msg: "Malformed MessagePack: unexpected EOF" }
     }
-    return
   }
 
   fn read_u8: Int | CodecError {
@@ -262,43 +257,43 @@ class Reader {
     CodecError { msg: "Malformed MessagePack: invalid UTF-8 string" }
   }
 
-  fn read_array(count: Int, depth: Int): Decoded | CodecError {
+  fn read_array(count: Int, depth: Int): Array(AnyData) | CodecError {
     if count > max_container_items {
       return CodecError { msg: "Malformed MessagePack: array size exceeds limit" }
     }
     out: Array(AnyData) = []
     for i in 0..count {
-      d = self.read_value(depth + 1)?
-      out.push(d.val)
+      v = self.read_value(depth + 1)?
+      out.push(v)
     }
-    Decoded { val: out }
+    out
   }
 
-  fn read_map(count: Int, depth: Int): Decoded | CodecError {
+  fn read_map(count: Int, depth: Int): Record | CodecError {
     if count > max_container_items {
       return CodecError { msg: "Malformed MessagePack: map size exceeds limit" }
     }
     out = empty_record()
     for i in 0..count {
-      kd = self.read_value(depth + 1)?
-      key = switch kd.val {
+      kv = self.read_value(depth + 1)?
+      key = switch kv {
         case s: String { s }
         else { return CodecError { msg: "Malformed MessagePack: map key must be a string" } }
       }
-      vd = self.read_value(depth + 1)?
-      out[key] = vd.val
+      val = self.read_value(depth + 1)?
+      out[key] = val
     }
-    Decoded { val: out }
+    out
   }
 
-  pub fn read_value(depth: Int): Decoded | CodecError {
+  pub fn read_value(depth: Int): AnyData | CodecError {
     if depth > max_depth {
       return CodecError { msg: "Malformed MessagePack: nesting too deep" }
     }
     tag = self.read_u8()?
     // Positive fixint (0x00..0x7f)
     if tag <= 0x7f {
-      return Decoded { val: tag }
+      return tag
     }
     // Fixmap (0x80..0x8f)
     if tag >= 0x80 && tag <= 0x8f {
@@ -310,77 +305,65 @@ class Reader {
     }
     // Fixstr (0xa0..0xbf)
     if tag >= 0xa0 && tag <= 0xbf {
-      s = self.read_str(tag & 0x1f)?
-      return Decoded { val: s }
+      return self.read_str(tag & 0x1f)?
     }
     // Negative fixint (0xe0..0xff)
     if tag >= 0xe0 {
-      return Decoded { val: tag - 256 }
+      return tag - 256
     }
     if tag == 0xc0 {
-      return Decoded { val: nil }
+      return nil
     }
     if tag == 0xc2 {
-      return Decoded { val: false }
+      return false
     }
     if tag == 0xc3 {
-      return Decoded { val: true }
+      return true
     }
     if tag == 0xc4 {
-      b = self.read_bytes(self.read_u8()?)?
-      return Decoded { val: b }
+      return self.read_bytes(self.read_u8()?)?
     }
     if tag == 0xc5 {
-      b = self.read_bytes(self.read_u16()?)?
-      return Decoded { val: b }
+      return self.read_bytes(self.read_u16()?)?
     }
     if tag == 0xc6 {
-      b = self.read_bytes(self.read_u32()?)?
-      return Decoded { val: b }
+      return self.read_bytes(self.read_u32()?)?
     }
     if tag == 0xcb {
-      f = self.read_f64()?
-      return Decoded { val: f }
+      return self.read_f64()?
     }
     if tag == 0xcc {
-      v = self.read_u8()?
-      return Decoded { val: v }
+      return self.read_u8()?
     }
     if tag == 0xcd {
-      v = self.read_u16()?
-      return Decoded { val: v }
+      return self.read_u16()?
     }
     if tag == 0xce {
-      v = self.read_u32()?
-      return Decoded { val: v }
+      return self.read_u32()?
     }
     if tag == 0xd0 {
       b = self.read_u8()?
-      return Decoded { val: if b >= 128 { b - 256 } else { b } }
+      return if b >= 128 { b - 256 } else { b }
     }
     if tag == 0xd1 {
       u = self.read_u16()?
-      return Decoded { val: if u >= 32768 { u - 65536 } else { u } }
+      return if u >= 32768 { u - 65536 } else { u }
     }
     if tag == 0xd2 {
       u = self.read_u32()?
-      return Decoded { val: if u >= 2147483648 { u - 4294967296 } else { u } }
+      return if u >= 2147483648 { u - 4294967296 } else { u }
     }
     if tag == 0xd3 {
-      v = self.read_i64()?
-      return Decoded { val: v }
+      return self.read_i64()?
     }
     if tag == 0xd9 {
-      s = self.read_str(self.read_u8()?)?
-      return Decoded { val: s }
+      return self.read_str(self.read_u8()?)?
     }
     if tag == 0xda {
-      s = self.read_str(self.read_u16()?)?
-      return Decoded { val: s }
+      return self.read_str(self.read_u16()?)?
     }
     if tag == 0xdb {
-      s = self.read_str(self.read_u32()?)?
-      return Decoded { val: s }
+      return self.read_str(self.read_u32()?)?
     }
     if tag == 0xdc {
       return self.read_array(self.read_u16()?, depth)
@@ -400,13 +383,12 @@ class Reader {
 
 pub fn decode_any(data: Bytes): AnyData | CodecError {
   r = Reader.new(data)
-  d = r.read_value(0)?
-  d.val
+  r.read_value(0)
 }
 
 pub fn decode_record(data: Bytes): Record | CodecError {
-  switch decode_any(data) {
-    case e: CodecError { e }
+  v = decode_any(data)?
+  switch v {
     case h: Hash(String, AnyData) { h }
     else { CodecError { msg: "Request body must be a MessagePack map" } }
   }

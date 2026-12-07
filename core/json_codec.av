@@ -13,14 +13,6 @@ pub struct CodecError: Error {
   }
 }
 
-fn is_non_finite(v: Float64): Bool {
-  v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0
-}
-
-fn write_escaped_str(buf: Buf, s: String) {
-  buf.push_str(json.encode(s))
-}
-
 pub fn write_any(buf: Buf, v: AnyData): Void | CodecError {
   switch v {
     case nil {
@@ -37,16 +29,16 @@ pub fn write_any(buf: Buf, v: AnyData): Void | CodecError {
       buf.push_str("${n}")
     }
     case f: Float64 {
-      if is_non_finite(f) {
+      if !f.is_finite() {
         return CodecError { msg: "non-finite float cannot be encoded as JSON" }
       }
       buf.push_str(json.encode(f))
     }
     case s: String {
-      write_escaped_str(buf, s)
+      json.write_escaped(buf, s)
     }
     case t: time.Time {
-      write_escaped_str(buf, t.iso())
+      json.write_escaped(buf, t.iso())
     }
     case bs: Bytes {
       buf.push_byte(91)
@@ -71,18 +63,14 @@ pub fn write_any(buf: Buf, v: AnyData): Void | CodecError {
     case h: Hash(String, AnyData) {
       buf.push_byte(123)
       first = true
-      for k in h.keys() {
+      for k, val in h {
         if !first {
           buf.push_byte(44)
         }
         first = false
-        write_escaped_str(buf, k)
+        json.write_escaped(buf, k)
         buf.push_byte(58)
-        if val = h.get(k) {
-          write_any(buf, val)?
-        } else {
-          buf.push_str("null")
-        }
+        write_any(buf, val)?
       }
       buf.push_byte(125)
     }
@@ -129,10 +117,8 @@ fn from_json_value(v: json.JsonValue): AnyData {
     }
     case obj {
       out = empty_record()
-      for k in v.members.keys() {
-        if sub = v.members.get(k) {
-          out[k] = from_json_value(sub)
-        }
+      for k, sub in v.members {
+        out[k] = from_json_value(sub)
       }
       out
     }

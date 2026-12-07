@@ -83,26 +83,8 @@ pub const class MailerPort {
   }
 }
 
-struct StoredMail {
-  pub from: String
-  pub to_joined: String
-  pub subject: String
-  pub text: String
-  pub html: String?
-  pub reply_to: String?
-}
-
-fn join_recipients(to: Array(String)): String {
-  buf = Buf.new()
-  for i, a in to {
-    if i > 0 { buf.push_byte(44) }
-    buf.push_str(a)
-  }
-  buf.to_s()
-}
-
 class MailState {
-  pub items: Array(StoredMail) = []
+  pub items: Array(Mail) = []
 
   pub fn initialize {
   }
@@ -119,18 +101,9 @@ pub const class MemoryMailer {
   }
 
   pub fn send(mail: Mail): Void | MailError {
-    sm = StoredMail {
-      from: mail.from,
-      to_joined: join_recipients(mail.to),
-      subject: mail.subject,
-      text: mail.text,
-      html: mail.html,
-      reply_to: mail.reply_to,
-    }
     self.state.with (st) {
-      st.items.push(sm)
+      st.items.push(mail)
     }
-    return
   }
 
   pub fn count: Int {
@@ -138,16 +111,12 @@ pub const class MemoryMailer {
   }
 
   pub fn get_at(idx: Int): Mail? {
-    found = self.state.with (st): StoredMail? {
+    self.state.with (st): Mail? {
       if idx >= 0 && idx < st.items.size {
         return st.items[idx]
       }
       nil
     }
-    if sm = found {
-      return Mail.new(sm.from, sm.to_joined.split(","), sm.subject, sm.text, sm.html, sm.reply_to)
-    }
-    nil
   }
 
   pub fn clear {
@@ -157,7 +126,6 @@ pub const class MemoryMailer {
   }
 
   pub fn to_port: MailerPort {
-    m = self
-    MailerPort.new((mail: Mail): Void | MailError { return m.send(mail) })
+    MailerPort.new((mail: Mail): Void | MailError { return self.send(mail) })
   }
 }

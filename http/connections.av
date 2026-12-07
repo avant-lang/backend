@@ -161,22 +161,17 @@ pub const class MemoryConnections {
   }
 
   pub fn send_topic(topic: String, payload: String): Int {
-    packed_ids = self.state.with (st): String {
+    target_ids = self.state.with (st): Array(String) {
+      out: Array(String) = []
       if ids = st.ids_by_topic.get(topic) {
-        buf = Buf.new()
-        for i, id in ids {
-          if i > 0 { buf.push_byte(10) }
-          buf.push_str(id)
+        for id in ids {
+          out.push(id)
         }
-        return buf.to_s()
       }
-      ""
-    }
-    if packed_ids.size == 0 {
-      return 0
+      out
     }
     sent = 0
-    for id in packed_ids.split("\n") {
+    for id in target_ids {
       if self.send(id, payload) {
         sent += 1
       }
@@ -185,20 +180,14 @@ pub const class MemoryConnections {
   }
 
   pub fn close_all {
-    packed_ids = self.state.with (st): String {
-      buf = Buf.new()
-      first = true
+    target_ids = self.state.with (st): Array(String) {
+      out: Array(String) = []
       for k in st.sockets.keys() {
-        if !first { buf.push_byte(10) }
-        first = false
-        buf.push_str(k)
+        out.push(k)
       }
-      buf.to_s()
+      out
     }
-    if packed_ids.size == 0 {
-      return
-    }
-    for id in packed_ids.split("\n") {
+    for id in target_ids {
       target = self.state.with (st): PushSocket? { st.sockets.get(id) }
       self.unregister(id)
       if sock = target {

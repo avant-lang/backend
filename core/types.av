@@ -149,12 +149,8 @@ pub fn clone_any(v: AnyData): AnyData {
 
 pub fn clone_record(r: Record): Record {
   out = empty_record()
-  for k in r.keys() {
-    if v = r.get(k) {
-      out[k] = clone_any(v)
-    } else {
-      out[k] = nil
-    }
+  for k, v in r {
+    out[k] = clone_any(v)
   }
   out
 }
