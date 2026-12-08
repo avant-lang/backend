@@ -215,15 +215,14 @@ class Reader {
 
   fn read_u16: Int | CodecError {
     self.need(2)?
-    v = (self.data[self.pos] << 8) | self.data[self.pos + 1]
+    v = self.data.read_u16_be(self.pos)
     self.pos += 2
     v
   }
 
   fn read_u32: Int | CodecError {
     self.need(4)?
-    p = self.pos
-    v = (self.data[p] << 24) | (self.data[p + 1] << 16) | (self.data[p + 2] << 8) | self.data[p + 3]
+    v = self.data.read_u32_be(self.pos)
     self.pos += 4
     v
   }
