@@ -298,13 +298,41 @@ class MemState {
   }
 
   pub fn snapshot_packed: Bytes {
-    buf = Buf.new()
+    buf = Buf.new(self.store.size * 64 + 4)
     buf.push_i32_le(self.store.size)
-    for k in self.store.keys() {
-      if bs = self.store.get(k) {
+    for _, bs in self.store {
+      buf.push_i32_le(bs.size)
+      buf.push_bytes(bs)
+    }
+    buf.to_bytes()
+  }
+
+  pub fn snapshot_range_packed(start: Int, limit_opt: Int?): Bytes {
+    total = self.store.size
+    if start >= total {
+      buf = Buf.new(4)
+      buf.push_i32_le(0)
+      return buf.to_bytes()
+    }
+    stop = total
+    if lim = limit_opt {
+      if start + lim < stop {
+        stop = start + lim
+      }
+    }
+    count = stop - start
+    buf = Buf.new(count * 64 + 4)
+    buf.push_i32_le(count)
+    idx = 0
+    for _, bs in self.store {
+      if idx >= stop {
+        break
+      }
+      if idx >= start {
         buf.push_i32_le(bs.size)
         buf.push_bytes(bs)
       }
+      idx += 1
     }
     buf.to_bytes()
   }
@@ -378,28 +406,46 @@ pub const class MemoryAdapter {
   pub fn find(ctx: RuleContext): Array(Record) | ServiceError {
     q = ctx.query()
     filters = q.typed_filters(self.schema_opt)?
+    start = q.skip ?? 0
+    if filters.size == 0 && q.sort.size == 0 {
+      lim = q.limit
+      packed = self.state.with (st): Bytes { st.snapshot_range_packed(start, lim) }
+      snap = unpack_records(packed)
+      if q.select.size == 0 {
+        return snap
+      }
+      out: Array(Record) = []
+      out.reserve(snap.size)
+      for rec in snap {
+        out.push(project_record(rec, q.select))
+      }
+      return out
+    }
     packed = self.state.with (st): Bytes { st.snapshot_packed() }
     snap = unpack_records(packed)
     matched: Array(Record) = []
-    for rec in snap {
-      ok = true
-      for field in filters.keys() {
-        for cond in filters.get(field) ?? [] {
-          if !matches_condition(rec, field, cond) {
-            ok = false
+    if filters.size == 0 {
+      matched = snap
+    } else {
+      for rec in snap {
+        ok = true
+        for field, conds in filters {
+          for cond in conds {
+            if !matches_condition(rec, field, cond) {
+              ok = false
+              break
+            }
+          }
+          if !ok {
             break
           }
         }
-        if !ok {
-          break
+        if ok {
+          matched.push(rec)
         }
-      }
-      if ok {
-        matched.push(rec)
       }
     }
     sort_records(matched, q.sort)
-    start = q.skip ?? 0
     if start >= matched.size {
       return []
     }
@@ -410,8 +456,15 @@ pub const class MemoryAdapter {
       }
     }
     out: Array(Record) = []
-    for i in start..stop {
-      out.push(project_record(matched[i], q.select))
+    out.reserve(stop - start)
+    if q.select.size == 0 {
+      for i in start..stop {
+        out.push(matched[i])
+      }
+    } else {
+      for i in start..stop {
+        out.push(project_record(matched[i], q.select))
+      }
     }
     out
   }

@@ -79,8 +79,23 @@ pub class HttpOverrides {
 }
 
 pub fn ascii_lower(s: String): String {
-  buf = Buf.new()
-  for i in 0..s.size {
+  n = s.size
+  first_upper = -1
+  for i in 0..n {
+    b = s[i]
+    if b >= 65 && b <= 90 {
+      first_upper = i
+      break
+    }
+  }
+  if first_upper < 0 {
+    return s
+  }
+  buf = Buf.new(n)
+  for i in 0..first_upper {
+    buf.push_byte(s[i])
+  }
+  for i in first_upper..n {
     b = s[i]
     if b >= 65 && b <= 90 {
       buf.push_byte(b + 32)

@@ -23,6 +23,12 @@ pub enum SerializerKind {
 
 pub fn serializer_from_header(hdr: String?): SerializerKind? {
   if raw = hdr {
+    if raw == "application/json" {
+      return :json
+    }
+    if raw == "application/msgpack" {
+      return :msgpack
+    }
     low = ascii_lower(raw)
     if low.contains("msgpack") {
       return :msgpack
@@ -111,16 +117,21 @@ pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response
         case record { encode_record_for(out_kind, ctx.result.rec) }
         case list { encode_records_for(out_kind, ctx.result.list) }
         case empty {
-          ok_rec: Record = ["success": true]
-          encode_record_for(out_kind, ok_rec)
+          switch out_kind {
+            case json { "{\"success\":true}".bytes }
+            case msgpack {
+              ok_rec: Record = ["success": true]
+              msgpack.encode_record(ok_rec)
+            }
+          }
         }
       }
       http.Response.bytes(bs, st).header("Content-Type", out_kind.content_type())
     }
   }
 
-  for k in ctx.http.headers.keys() {
-    if v = ctx.http.headers.get(k) {
+  if ctx.http.headers.size > 0 {
+    for k, v in ctx.http.headers {
       resp = resp.header(k, v)
     }
   }
@@ -131,6 +142,10 @@ pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response
 }
 
 pub fn normalize_path(raw: String): String {
+  n = raw.size
+  if n > 0 && raw[0] == 47 && (n == 1 || (raw[n - 1] != 47 && raw[n - 1] > 32)) {
+    return raw
+  }
   p = raw.strip()
   if p.size == 0 {
     return "/"
@@ -224,11 +239,15 @@ pub fn headers_view_from_http(req: http.Request): HeadersView {
 
 pub fn params_view_from_http(req: http.Request): ParamsView {
   ps = req.params()
+  n = ps.count()
   arr: Array((String, String)) = []
-  for i in 0..ps.count() {
-    k = ps.name_at(i) ?? ""
-    v = ps.value_at(i) ?? ""
-    arr.push((k, v))
+  if n > 0 {
+    arr.reserve(n)
+    for i in 0..n {
+      k = ps.name_at(i) ?? ""
+      v = ps.value_at(i) ?? ""
+      arr.push((k, v))
+    }
   }
   ParamsView.new(arr)
 }

@@ -79,7 +79,7 @@ pub fn write_any(buf: Buf, v: AnyData): Void | CodecError {
 }
 
 pub fn encode_any(v: AnyData): String | CodecError {
-  buf = Buf.new()
+  buf = Buf.new(128)
   write_any(buf, v)?
   buf.to_s()
 }
@@ -89,7 +89,7 @@ pub fn encode_record(r: Record): String | CodecError {
 }
 
 pub fn encode_records(rs: Array(Record)): String | CodecError {
-  buf = Buf.new()
+  buf = Buf.new(rs.size * 64 + 2)
   buf.push_byte(91)
   for i, r in rs {
     if i > 0 {
@@ -110,6 +110,7 @@ fn from_json_value(v: json.JsonValue): AnyData {
     case str { v.str_val }
     case arr {
       out: Array(AnyData) = []
+      out.reserve(v.arr.size)
       for item in v.arr {
         out.push(from_json_value(item))
       }
