@@ -333,6 +333,8 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
 
   (ctx: RuleContext): ServiceError? {
     if ctx.phase == :before {
+      ctx.store.delete("alumna.cache.hit")
+      ctx.store.delete("alumna.cache.fgen")
       if has_provider(skips, ctx.provider) {
         return nil
       }
@@ -649,6 +651,8 @@ pub const class Session {
       hdr = ctx.headers.get("cookie") ?? ""
       sid = cookie_value(hdr, sess.cookie_name) ?? ""
       if sid.size == 0 {
+        ctx.store.delete(sess.store_key)
+        ctx.store.delete("alumna.sid")
         if sess.required {
           return ServiceError.unauthorized("Missing session")
         }
@@ -657,6 +661,8 @@ pub const class Session {
       switch (sess.store.get_fn)(sid) {
         case StoreError { return ServiceError.internal("session store error") }
         case nil {
+          ctx.store.delete(sess.store_key)
+          ctx.store.delete("alumna.sid")
           if !sess.required {
             return nil
           }
