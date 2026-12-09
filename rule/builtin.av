@@ -731,19 +731,35 @@ pub fn jwt_verify(
   p_str = String.from_utf8(p_bytes) ?? return ServiceError.unauthorized("Invalid token payload")
   claims = if r = json_codec.decode_record(p_str) { r } else _ { return ServiceError.unauthorized("Invalid token payload") }
 
-  now_sec = time.now().sec
-  if exp = dig_int(claims, "exp") {
-    if now_sec > exp + leeway {
+  now_sec = time.now().sec.to_f()
+  leeway_f = leeway.to_f()
+  if exp_raw = claims.get("exp") {
+    exp_f = switch exp_raw {
+      case n: Int { n.to_f() }
+      case f: Float64 { f }
+      else { return ServiceError.unauthorized("Invalid token exp claim") }
+    }
+    if now_sec > exp_f + leeway_f {
       return ServiceError.unauthorized("Token expired")
     }
   }
-  if nbf = dig_int(claims, "nbf") {
-    if now_sec + leeway < nbf {
+  if nbf_raw = claims.get("nbf") {
+    nbf_f = switch nbf_raw {
+      case n: Int { n.to_f() }
+      case f: Float64 { f }
+      else { return ServiceError.unauthorized("Invalid token nbf claim") }
+    }
+    if now_sec + leeway_f < nbf_f {
       return ServiceError.unauthorized("Token not yet valid")
     }
   }
-  if iat = dig_int(claims, "iat") {
-    if iat > now_sec + leeway {
+  if iat_raw = claims.get("iat") {
+    iat_f = switch iat_raw {
+      case n: Int { n.to_f() }
+      case f: Float64 { f }
+      else { return ServiceError.unauthorized("Invalid token iat claim") }
+    }
+    if iat_f > now_sec + leeway_f {
       return ServiceError.unauthorized("Token issued in the future")
     }
   }

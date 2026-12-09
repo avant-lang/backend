@@ -45,48 +45,37 @@ fn open_table_db(db_path: String, table: String): sqlite.Db | ServiceError {
   db
 }
 
-fn cmp_sqlite_any(a: AnyData, b: AnyData): Int {
-  switch a {
-    case na: Int {
-      switch b {
-        case nb: Int {
-          if na < nb { return -1 }
-          if na > nb { return 1 }
-          return 0
-        }
-        case fb: Float64 {
-          fa = na.to_f()
-          if fa < fb { return -1 }
-          if fa > fb { return 1 }
-          return 0
-        }
-        else { return 0 }
-      }
-    }
-    case sa: String {
-      switch b {
-        case sb: String {
-          if sa < sb { return -1 }
-          if sa > sb { return 1 }
-          return 0
-        }
-        else { return 0 }
-      }
-    }
-    else { return 0 }
-  }
-}
-
 fn sqlite_cond_matches(rec: Record, field: String, cond: TypedCondition): Bool {
   actual: AnyData = if v = dig(rec, field) { v } else { nil }
   switch cond.op {
-    case eq { cmp_sqlite_any(actual, cond.val) == 0 }
-    case ne { cmp_sqlite_any(actual, cond.val) != 0 }
-    case gt { cmp_sqlite_any(actual, cond.val) > 0 }
-    case gte { cmp_sqlite_any(actual, cond.val) >= 0 }
-    case lt { cmp_sqlite_any(actual, cond.val) < 0 }
-    case lte { cmp_sqlite_any(actual, cond.val) <= 0 }
-    else { true }
+    case eq { cmp_any(actual, cond.val) == 0 }
+    case ne { cmp_any(actual, cond.val) != 0 }
+    case gt { cmp_any(actual, cond.val) > 0 }
+    case gte { cmp_any(actual, cond.val) >= 0 }
+    case lt { cmp_any(actual, cond.val) < 0 }
+    case lte { cmp_any(actual, cond.val) <= 0 }
+    case in_op {
+      switch cond.val {
+        case arr: Array(AnyData) {
+          for item in arr {
+            if cmp_any(actual, item) == 0 { return true }
+          }
+          false
+        }
+        else { false }
+      }
+    }
+    case nin {
+      switch cond.val {
+        case arr: Array(AnyData) {
+          for item in arr {
+            if cmp_any(actual, item) == 0 { return false }
+          }
+          true
+        }
+        else { true }
+      }
+    }
   }
 }
 
@@ -100,7 +89,7 @@ fn sort_sqlite_records(rs: Array(Record), keys: Array(SortKey)) {
       for sk in keys {
         va: AnyData = if v = dig(rs[j], sk.field) { v } else { nil }
         vb: AnyData = if v = dig(cur, sk.field) { v } else { nil }
-        c = cmp_sqlite_any(va, vb)
+        c = cmp_any(va, vb)
         if c != 0 {
           cmp = if sk.dir < 0 { -c } else { c }
           break
@@ -158,7 +147,7 @@ pub const class SqliteAdapter {
         for uf in self.unique_fields {
           if cv = dig(candidate, uf) {
             if ev = dig(existing, uf) {
-              if cmp_sqlite_any(cv, ev) == 0 {
+              if cmp_any(cv, ev) == 0 {
                 det: Record = [uf: "already exists"]
                 return ServiceError.unprocessable("Duplicate value for '${uf}'", det)
               }
@@ -202,7 +191,7 @@ pub const class SqliteAdapter {
     if start >= matched.size { return [] }
     stop = matched.size
     if lim = q.limit {
-      if start + lim < stop { stop = start + lim }
+      if lim >= 0 && lim < stop - start { stop = start + lim }
     }
     out: Array(Record) = []
     for i in start..stop {

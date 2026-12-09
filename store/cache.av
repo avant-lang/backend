@@ -30,8 +30,33 @@ class CacheState {
   pub entries: Hash(String, CacheEntry) = Hash(String, CacheEntry).new()
   pub ops: Int = 0
   pub cleanup_every: Int
+  pub max_entries: Int
 
-  pub fn initialize(self.cleanup_every) {
+  pub fn initialize(self.cleanup_every, self.max_entries) {
+  }
+
+  pub fn evict_if_full(key: String, now: Int) {
+    if self.entries.has(key) || self.entries.size < self.max_entries {
+      return
+    }
+    // Prune expired first; if still full, evict one entry to stay bounded.
+    dead: Array(String) = []
+    for k in self.entries.keys() {
+      if ent = self.entries.get(k) {
+        if ent.expires_at > 0 && now >= ent.expires_at {
+          dead.push(k)
+        }
+      }
+    }
+    for k in dead {
+      self.entries.delete(k)
+    }
+    if self.entries.size >= self.max_entries {
+      for k in self.entries.keys() {
+        self.entries.delete(k)
+        break
+      }
+    }
   }
 
   pub fn maybe_prune(now: Int) {
@@ -57,11 +82,14 @@ class CacheState {
 pub const class MemoryCache {
   state: sync.Mutex(CacheState)
 
-  pub fn self.create_new(cleanup_every: Int = 1024): MemoryCache {
+  pub fn self.create_new(cleanup_every: Int = 1024, max_entries: Int = 65536): MemoryCache {
     if cleanup_every < 1 {
       panic("MemoryCache cleanup_every must be >= 1")
     }
-    MemoryCache.new(sync.Mutex(CacheState).new(CacheState.new(cleanup_every)))
+    if max_entries < 1 {
+      panic("MemoryCache max_entries must be >= 1")
+    }
+    MemoryCache.new(sync.Mutex(CacheState).new(CacheState.new(cleanup_every, max_entries)))
   }
 
   fn initialize(self.state) {
@@ -94,6 +122,7 @@ pub const class MemoryCache {
     now = now_ms()
     self.state.with (st) {
       st.maybe_prune(now)
+      st.evict_if_full(key, now)
       st.entries[key] = CacheEntry { value: value, expires_at: exp }
     }
     return
@@ -116,6 +145,7 @@ pub const class MemoryCache {
           return false
         }
       }
+      st.evict_if_full(key, now)
       st.entries[key] = CacheEntry { value: value, expires_at: exp }
       true
     }

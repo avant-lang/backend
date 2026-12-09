@@ -231,7 +231,13 @@ pub fn headers_view_from_http(req: http.Request): HeadersView {
     k = hs.name_at(i) ?? ""
     v = hs.value_at(i) ?? ""
     if k.size > 0 {
-      m[ascii_lower(k)] = v
+      lk = ascii_lower(k)
+      if prev = m.get(lk) {
+        sep = if lk == "cookie" { "; " } else { ", " }
+        m[lk] = "${prev}${sep}${v}"
+      } else {
+        m[lk] = v
+      }
     }
   }
   HeadersView.new(m)

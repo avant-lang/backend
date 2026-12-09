@@ -356,20 +356,18 @@ pub const class App {
       }
 
       sd_opt = self.ws_sessions.with (st): WsSessionData? { st.by_ws_id.get(ws_id) }
+      sd = sd_opt ?? return encode_ws_error(req_id, ServiceError.unauthorized("WebSocket session closed"))
       hv = HeadersView.empty()
-      rip = "127.0.0.1"
+      rip = sd.remote_ip
       store = empty_record()
-      if sd = sd_opt {
-        rip = sd.remote_ip
-        if hr = json_codec.decode_record(sd.headers_json) {
-          for k in hr.keys() {
-            if v = dig_str(hr, k) { hv.set(k, v) }
-          }
-        } else _ { }
-        if sr = json_codec.decode_record(sd.store_json) {
-          store = sr
-        } else _ { }
-      }
+      if hr = json_codec.decode_record(sd.headers_json) {
+        for k in hr.keys() {
+          if v = dig_str(hr, k) { hv.set(k, v) }
+        }
+      } else _ { }
+      if sr = json_codec.decode_record(sd.store_json) {
+        store = sr
+      } else _ { }
 
       ctx = RuleContext.new(
         svc.path,
@@ -389,13 +387,11 @@ pub const class App {
       self.dispatch(svc, ctx)
 
       // Persist updated session store back for subsequent frames on this socket
-      if sd = sd_opt {
-        new_sjson = if s = json_codec.encode_record(ctx.store) { s } else _ { sd.store_json }
-        updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: new_sjson }
-        self.ws_sessions.with (st) {
-          if st.by_ws_id.has(ws_id) {
-            st.by_ws_id[ws_id] = updated
-          }
+      new_sjson = if s = json_codec.encode_record(ctx.store) { s } else _ { sd.store_json }
+      updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: new_sjson }
+      self.ws_sessions.with (st) {
+        if st.by_ws_id.has(ws_id) {
+          st.by_ws_id[ws_id] = updated
         }
       }
 

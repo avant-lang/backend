@@ -107,7 +107,7 @@ fn num_as_f64(v: AnyData): Float64? {
   }
 }
 
-fn cmp_any(a: AnyData, b: AnyData): Int {
+pub fn cmp_any(a: AnyData, b: AnyData): Int {
   wa = type_weight(a)
   wb = type_weight(b)
   if wa != wb {
@@ -316,7 +316,7 @@ class MemState {
     }
     stop = total
     if lim = limit_opt {
-      if start + lim < stop {
+      if lim >= 0 && lim < stop - start {
         stop = start + lim
       }
     }
