@@ -196,13 +196,35 @@ pub const class Schema {
   fn validate_into(data: Record, method: ServiceMethod, prefix: String, is_root: Bool, errs: Array(FieldError)) {
     if self.strict {
       for k in data.keys() {
-        if is_root && k == "$unset" {
+        if is_root && k == "$unset" && method == :patch {
           continue
         }
         if _ = self.field_by_name(k) {
           continue
         }
         errs.push(FieldError { field: join_path(prefix, k), msg: "unknown field" })
+      }
+    }
+    if is_root && method == :patch {
+      if uval = data.get("$unset") {
+        switch uval {
+          case uh: Hash(String, AnyData) {
+            for uk in uh.keys() {
+              if uf = self.field_by_name(uk) {
+                if uf.read_only {
+                  errs.push(FieldError { field: join_path(prefix, uk), msg: "field is read-only" })
+                } else if uf.required {
+                  errs.push(FieldError { field: join_path(prefix, uk), msg: "cannot unset required field" })
+                }
+              } else if self.strict {
+                errs.push(FieldError { field: join_path(prefix, uk), msg: "unknown field" })
+              }
+            }
+          }
+          else {
+            errs.push(FieldError { field: "$unset", msg: "must be Hash" })
+          }
+        }
       }
     }
 
@@ -285,7 +307,8 @@ pub const class Schema {
               ip = "${fpath}[${idx}]"
               switch item {
                 case ih: Hash(String, AnyData) {
-                  sub.validate_into(ih, method, ip, false, errs)
+                  item_method = if method == :patch { ServiceMethod.create } else { method }
+                  sub.validate_into(ih, item_method, ip, false, errs)
                 }
                 else {
                   errs.push(FieldError { field: ip, msg: "must be Hash" })

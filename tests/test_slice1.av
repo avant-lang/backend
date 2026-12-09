@@ -275,7 +275,7 @@ fn main {
     t.check(if fd = user_schema.find_field("members[0].email") { fd.format == :email } else { false }, "find_field array bracket strip")
     t.check(if _ = user_schema.find_field("nope.x") { false } else { true }, "find_field miss")
 
-    // Valid :create injects default `active: true` and allows root `$unset`
+    // Valid :create injects default `active: true`
     valid_rec: Record = [
       "email": "ada@example.com",
       "slug": "ada-lovelace",
@@ -284,11 +284,13 @@ fn main {
       "tags": ["a", "b"],
       "billing": ["plan": "pro"],
       "members": [["email": "grace@example.com"]],
-      "$unset": ["meta": true],
     ]
     errs_ok = user_schema.validate(valid_rec, :create)
     t.check(errs_ok.size == 0, "valid create passes")
     t.check((dig_bool(valid_rec, "active") ?? false) == true, "default injected on :create")
+    // $unset on :patch must reject required/unknown fields
+    bad_unset: Record = ["$unset": ["email": true]]
+    t.check(user_schema.validate(bad_unset, :patch).size > 0, "patch $unset rejects required field")
 
     // Invalid :create checks strict, read_only, required, nullable, type, format, nested array path
     bad_rec: Record = [

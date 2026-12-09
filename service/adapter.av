@@ -451,7 +451,7 @@ pub const class MemoryAdapter {
     }
     stop = matched.size
     if lim = q.limit {
-      if start + lim < stop {
+      if lim >= 0 && lim < stop - start {
         stop = start + lim
       }
     }

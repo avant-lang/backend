@@ -90,13 +90,18 @@ pub fn cors(
   max_age_hdr = "${max_age}"
 
   (ctx: RuleContext): ServiceError? {
+    if !wildcard {
+      ctx.http.set_header("Vary", "Origin")
+    }
     raw_origin = ctx.headers.get("origin") ?? return nil
     norm = normalize_origin(raw_origin)
     matched = wildcard
+    matched_origin = ""
     if !matched {
       for a in allowed {
         if a == norm {
           matched = true
+          matched_origin = a
           break
         }
       }
@@ -107,8 +112,7 @@ pub fn cors(
     if wildcard {
       ctx.http.set_header("Access-Control-Allow-Origin", "*")
     } else {
-      ctx.http.set_header("Access-Control-Allow-Origin", raw_origin)
-      ctx.http.set_header("Vary", "Origin")
+      ctx.http.set_header("Access-Control-Allow-Origin", matched_origin)
     }
     if credentials {
       ctx.http.set_header("Access-Control-Allow-Credentials", "true")
@@ -595,7 +599,12 @@ pub const class Session {
       }
       switch (sess.store.get_fn)(sid) {
         case StoreError { return ServiceError.internal("session store error") }
-        case nil { return ServiceError.unauthorized("Invalid or expired session") }
+        case nil {
+          if !sess.required {
+            return nil
+          }
+          return ServiceError.unauthorized("Invalid or expired session")
+        }
         case raw: String {
           if rec = json_codec.decode_record(raw) {
             ctx.store[sess.store_key] = rec

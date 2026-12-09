@@ -261,6 +261,8 @@ pub fn resolve_remote_ip(direct_peer: String, headers: HeadersView, mode: TrustM
     if ips.size > 0 {
       return pick_from_chain(ips, peer, mode, cidrs)
     }
+    // Never fall through to X-Forwarded-For / X-Real-IP when Forwarded is present.
+    return peer
   }
   if xff = headers.get("x-forwarded-for") {
     ips = extract_xff_ips(xff)

@@ -254,39 +254,38 @@ pub class Query {
   }
 
   // Canonical SHA-256 fingerprint used by Alumna.cache for `find` cache keys.
+  // Length-prefixes every field/operator/value/sort/select token so delimiters
+  // inside user values cannot collide with another query's fingerprint.
   pub fn fingerprint: String {
     buf = Buf.new()
     fkeys = self.filters.keys()
     fkeys.sort()
-    buf.push_str("f:")
+    buf.push_str("f:${fkeys.size}:")
     for fk in fkeys {
-      buf.push_str(fk)
-      buf.push_str("=[")
-      for rc in self.filters.get(fk) ?? [] {
-        buf.push_str(rc.op.to_s())
-        buf.push_str(":")
-        buf.push_str(rc.raw)
-        buf.push_str(";")
+      buf.push_str("${fk.size}:${fk}:")
+      conds = self.filters.get(fk) ?? []
+      buf.push_str("${conds.size}:")
+      for rc in conds {
+        op_s = rc.op.to_s()
+        buf.push_str("${op_s.size}:${op_s}:${rc.raw.size}:${rc.raw};")
       }
-      buf.push_str("],")
     }
     buf.push_str("l:")
     if l = self.limit { buf.push_str("${l}") }
     buf.push_str(";k:")
     if sk = self.skip { buf.push_str("${sk}") }
-    buf.push_str(";s:")
+    buf.push_str(";s:${self.sort.size}:")
     for sk in self.sort {
-      buf.push_str("${sk.field}:${sk.dir},")
+      buf.push_str("${sk.field.size}:${sk.field}:${sk.dir},")
     }
     sels: Array(String) = []
     for s in self.select {
       sels.push(s)
     }
     sels.sort()
-    buf.push_str(";p:")
+    buf.push_str(";p:${sels.size}:")
     for s in sels {
-      buf.push_str(s)
-      buf.push_str(",")
+      buf.push_str("${s.size}:${s},")
     }
     digest.sha256_hex(buf.to_bytes())
   }
