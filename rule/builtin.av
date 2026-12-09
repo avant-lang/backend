@@ -184,16 +184,12 @@ class RateState {
   pub entries: Hash(String, RateEntry) = Hash(String, RateEntry).new()
   pub ops: Int = 0
   pub cleanup_every: Int
+  pub max_entries: Int
 
-  pub fn initialize(self.cleanup_every) {
+  pub fn initialize(self.cleanup_every, self.max_entries) {
   }
 
-  pub fn maybe_prune(now: Int) {
-    self.ops += 1
-    if self.ops < self.cleanup_every {
-      return
-    }
-    self.ops = 0
+  pub fn prune_expired(now: Int) {
     dead: Array(String) = []
     for k in self.entries.keys() {
       if ent = self.entries.get(k) {
@@ -206,13 +202,43 @@ class RateState {
       self.entries.delete(k)
     }
   }
+
+  pub fn maybe_prune(now: Int) {
+    self.ops += 1
+    if self.ops < self.cleanup_every {
+      return
+    }
+    self.ops = 0
+    self.prune_expired(now)
+  }
+
+  pub fn evict_if_full(now: Int) {
+    if self.max_entries <= 0 || self.entries.size < self.max_entries {
+      return
+    }
+    self.prune_expired(now)
+    if self.entries.size < self.max_entries {
+      return
+    }
+    drop_n = self.entries.size - self.max_entries + 1
+    evict: Array(String) = []
+    for k in self.entries.keys() {
+      evict.push(k)
+      if evict.size >= drop_n {
+        break
+      }
+    }
+    for k in evict {
+      self.entries.delete(k)
+    }
+  }
 }
 
 pub const class MemoryRateLimitStore {
   state: sync.Mutex(RateState)
 
-  pub fn self.create_new(cleanup_every: Int = 1024): MemoryRateLimitStore {
-    MemoryRateLimitStore.new(sync.Mutex(RateState).new(RateState.new(cleanup_every)))
+  pub fn self.create_new(cleanup_every: Int = 1024, max_entries: Int = 65536): MemoryRateLimitStore {
+    MemoryRateLimitStore.new(sync.Mutex(RateState).new(RateState.new(cleanup_every, max_entries)))
   }
 
   fn initialize(self.state) {
@@ -230,6 +256,8 @@ pub const class MemoryRateLimitStore {
           st.entries[key] = RateEntry { count: nxt, deadline_ms: ent.deadline_ms, reset_unix: ent.reset_unix }
           return RateHit { count: nxt, reset_unix: ent.reset_unix }
         }
+      } else {
+        st.evict_if_full(now)
       }
       st.entries[key] = RateEntry { count: 1, deadline_ms: now + win_ms, reset_unix: wall_reset }
       RateHit { count: 1, reset_unix: wall_reset }
@@ -465,14 +493,12 @@ class SessionState {
   pub entries: Hash(String, SessionEntry) = Hash(String, SessionEntry).new()
   pub ops: Int = 0
   pub cleanup_every: Int
+  pub max_entries: Int
 
-  pub fn initialize(self.cleanup_every) {
+  pub fn initialize(self.cleanup_every, self.max_entries) {
   }
 
-  pub fn maybe_prune(now: Int) {
-    self.ops += 1
-    if self.ops < self.cleanup_every { return }
-    self.ops = 0
+  pub fn prune_expired(now: Int) {
     dead: Array(String) = []
     for k in self.entries.keys() {
       if ent = self.entries.get(k) {
@@ -481,14 +507,42 @@ class SessionState {
     }
     for k in dead { self.entries.delete(k) }
   }
+
+  pub fn maybe_prune(now: Int) {
+    self.ops += 1
+    if self.ops < self.cleanup_every { return }
+    self.ops = 0
+    self.prune_expired(now)
+  }
+
+  pub fn evict_if_full(now: Int) {
+    if self.max_entries <= 0 || self.entries.size < self.max_entries {
+      return
+    }
+    self.prune_expired(now)
+    if self.entries.size < self.max_entries {
+      return
+    }
+    drop_n = self.entries.size - self.max_entries + 1
+    evict: Array(String) = []
+    for k in self.entries.keys() {
+      evict.push(k)
+      if evict.size >= drop_n {
+        break
+      }
+    }
+    for k in evict {
+      self.entries.delete(k)
+    }
+  }
 }
 
 pub const class MemorySessionStore {
   pub default_ttl_sec: Int
   state: sync.Mutex(SessionState)
 
-  pub fn self.create_new(default_ttl_sec: Int = 86400, cleanup_every: Int = 1024): MemorySessionStore {
-    MemorySessionStore.new(default_ttl_sec, sync.Mutex(SessionState).new(SessionState.new(cleanup_every)))
+  pub fn self.create_new(default_ttl_sec: Int = 86400, cleanup_every: Int = 1024, max_entries: Int = 65536): MemorySessionStore {
+    MemorySessionStore.new(default_ttl_sec, sync.Mutex(SessionState).new(SessionState.new(cleanup_every, max_entries)))
   }
 
   fn initialize(self.default_ttl_sec, self.state) {
@@ -513,6 +567,9 @@ pub const class MemorySessionStore {
     now = now_ms()
     self.state.with (st) {
       st.maybe_prune(now)
+      if st.entries.get(id).is_nil() {
+        st.evict_if_full(now)
+      }
       st.entries[id] = SessionEntry { payload: payload, deadline_ms: now + ttl_sec * 1000 }
     }
     return

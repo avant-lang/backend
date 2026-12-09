@@ -203,15 +203,22 @@ fn extract_forwarded_ips(hdr: String): Array(String) {
     return out
   }
   for entry in hdr.split(",") {
+    matched = false
     for part in entry.split(";") {
       trimmed = part.strip()
       low = ascii_lower(trimmed)
       if low.starts_with("for=") {
+        matched = true
         cand = strip_forwarded_ip(trimmed[4..])
         if _ = parse_ip(cand) {
           out.push(cand)
+        } else {
+          out.push("")
         }
       }
+    }
+    if !matched && entry.strip().size > 0 {
+      out.push("")
     }
   }
   out
@@ -223,6 +230,8 @@ fn extract_xff_ips(hdr: String): Array(String) {
     cand = strip_forwarded_ip(part)
     if _ = parse_ip(cand) {
       out.push(cand)
+    } else {
+      out.push("")
     }
   }
   out
@@ -233,19 +242,30 @@ fn pick_from_chain(ips: Array(String), peer: String, mode: TrustMode, cidrs: Arr
     return peer
   }
   if mode == :all {
-    return ips[0]
+    for x in ips {
+      if x.size > 0 {
+        return x
+      }
+    }
+    return peer
   }
   chain: Array(String) = []
   for x in ips { chain.push(x) }
   chain.push(peer)
+  last = peer
   i = chain.size - 1
   while i >= 0 {
-    if !is_trusted(chain[i], cidrs) {
-      return chain[i]
+    hop = chain[i]
+    if hop.size == 0 {
+      return last
+    }
+    last = hop
+    if !is_trusted(hop, cidrs) {
+      return hop
     }
     i -= 1
   }
-  chain[0]
+  last
 }
 
 pub fn resolve_remote_ip(direct_peer: String, headers: HeadersView, mode: TrustMode, cidrs: Array(IpCidr)): String {
