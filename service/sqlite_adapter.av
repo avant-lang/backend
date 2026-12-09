@@ -13,7 +13,26 @@ import std.sqlite
 import std.sync
 import std.time
 
+fn valid_sql_ident(name: String): Bool {
+  if name.size == 0 {
+    return false
+  }
+  for i, b in name.bytes {
+    is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    is_digit = b >= 48 && b <= 57
+    if i == 0 {
+      if !is_alpha { return false }
+    } else {
+      if !is_alpha && !is_digit { return false }
+    }
+  }
+  true
+}
+
 fn open_table_db(db_path: String, table: String): sqlite.Db | ServiceError {
+  if !valid_sql_ident(table) {
+    return ServiceError.bad_request("invalid sqlite table identifier: ${table}")
+  }
   db = if d = sqlite.open(db_path) { d } else e { return ServiceError.internal("sqlite open: ${e.message()}") }
   _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
   switch db.exec("CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL)") {

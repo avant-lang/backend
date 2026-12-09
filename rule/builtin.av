@@ -672,6 +672,9 @@ pub const class Session {
 const jwt_header_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" // {"alg":"HS256","typ":"JWT"}
 
 pub fn jwt_encode(payload: Record, secret: String): String | ServiceError {
+  if secret.size == 0 {
+    return ServiceError.internal("jwt secret must not be empty")
+  }
   pjson = if s = json_codec.encode_record(payload) { s } else _ { return ServiceError.internal("jwt encode failed") }
   pb64 = pjson.bytes.to_base64_url()
   signing_input = "${jwt_header_b64}.${pb64}"
@@ -686,6 +689,9 @@ pub fn jwt_verify(
   iss: String? = nil,
   aud: String? = nil
 ): Record | ServiceError {
+  if secret.size == 0 {
+    return ServiceError.internal("jwt secret must not be empty")
+  }
   // Strictly 2 dots
   d1 = -1
   d2 = -1
@@ -782,6 +788,9 @@ pub fn jwt_rule(
   iss: String? = nil,
   aud: String? = nil
 ): Rule {
+  if secret.size == 0 {
+    panic("alumna.rule.jwt_rule: JWT secret must not be empty")
+  }
   skips: Array(String) = []
   for p in skip_providers { skips.push(p) }
   scheme_low = ascii_lower(scheme)

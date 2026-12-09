@@ -83,8 +83,20 @@ pub const class MailerPort {
   }
 }
 
+const class MailRecord {
+  pub from: String
+  pub to_joined: String
+  pub subject: String
+  pub text: String
+  pub html: String?
+  pub reply_to: String?
+
+  pub fn initialize(self.from, self.to_joined, self.subject, self.text, self.html, self.reply_to) {
+  }
+}
+
 class MailState {
-  pub items: Array(Mail) = []
+  pub items: Array(MailRecord) = []
 
   pub fn initialize {
   }
@@ -101,8 +113,9 @@ pub const class MemoryMailer {
   }
 
   pub fn send(mail: Mail): Void | MailError {
+    rec = MailRecord.new(mail.from, mail.to.join("\n"), mail.subject, mail.text, mail.html, mail.reply_to)
     self.state.with (st) {
-      st.items.push(mail)
+      st.items.push(rec)
     }
   }
 
@@ -111,12 +124,16 @@ pub const class MemoryMailer {
   }
 
   pub fn get_at(idx: Int): Mail? {
-    self.state.with (st): Mail? {
+    rec = self.state.with (st): MailRecord? {
       if idx >= 0 && idx < st.items.size {
         return st.items[idx]
       }
       nil
     }
+    if r = rec {
+      return Mail.new(r.from, r.to_joined.split("\n"), r.subject, r.text, r.html, r.reply_to)
+    }
+    nil
   }
 
   pub fn clear {
