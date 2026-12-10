@@ -205,7 +205,7 @@ pub const class Schema {
         errs.push(FieldError { field: join_path(prefix, k), msg: "unknown field" })
       }
     }
-    if is_root && method == :patch {
+    if is_root && method == :patch && data.has("$unset") {
       if uval = data.get("$unset") {
         switch uval {
           case uh: Hash(String, AnyData) {
@@ -225,6 +225,8 @@ pub const class Schema {
             errs.push(FieldError { field: "$unset", msg: "must be Hash" })
           }
         }
+      } else {
+        errs.push(FieldError { field: "$unset", msg: "must be Hash" })
       }
     }
 

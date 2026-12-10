@@ -1,13 +1,13 @@
 import app { App, ServiceBuilder }
 import core.json_codec
 import core.msgpack
-import core.types { AnyData, Record, dig_int, dig_str, empty_record }
+import core.types { AnyData, Record, dig_bool, dig_int, dig_str, empty_record }
 import http.router { encode_record_for, encode_records_for, resolve_route_path, serializer_from_header }
 import http.trust { TrustMode, parse_cidr, parse_ipv4, resolve_remote_ip }
 import rule.builtin
 import schema.schema { Schema }
 import service.adapter { MemoryAdapter, ServicePort, cmp_any }
-import service.context { HeadersView, ParamsView, RuleContext }
+import service.context { HeadersView, ParamsView, RuleContext, ServiceResult }
 import service.error { ServiceError }
 import service.query { Query }
 import service.sqlite_adapter { SqliteAdapter }
@@ -988,6 +988,99 @@ pub fn main {
     _ = fs.delete(db_path)
     _ = fs.delete("${db_path}-wal")
     _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  // 31. PATCH with {"$unset": null} returns 422 with details {"$unset": "must be Hash"}
+  t.test("PATCH with $unset: null returns 422 with $unset detail", () {
+    sc = Schema.builder().str("name", required: true).str("bio").build()
+    ad = MemoryAdapter.create_new(sc)
+    app = App.builder()
+      .use_service("/items", ad.to_port(), setup: (sb: ServiceBuilder) {
+        sb.before(builtin.validate(sc), on: :all)
+      })
+      .build()
+    c = AppClient.new(app)
+
+    r_create = c.post("/items", ["name": "Alice", "bio": "hi"])
+    t.check(r_create.status() == 201, "PATCH $unset null setup created record")
+    rid = if rec = r_create.json_record() { dig_str(rec, "id") ?? "" } else _ { "" }
+
+    r_patch = c.request(
+      "PATCH",
+      "/items/${rid}",
+      body: "{\"$unset\":null}".bytes,
+      headers: [http.Header { name: "Content-Type", value: "application/json" }]
+    )
+    t.check(r_patch.status() == 422, "PATCH with {$unset: null} returns 422")
+    if body = r_patch.json_record() {
+      t.check((dig_str(body, "details.$unset") ?? "") == "must be Hash", "PATCH with {$unset: null} sets details.$unset to 'must be Hash'")
+    } else _ {
+      t.check(false, "PATCH with {$unset: null} response body is JSON object")
+    }
+    nil
+  })
+
+  // 32. RuleContext.call preserves nil entries in parent store and allows extra_store to override with nil
+  t.test("RuleContext.call preserves nil store keys and allows nil overrides in extra_store", () {
+    child_port = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        out: Array(Record) = []
+        out
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        rec: Record = [
+          "k_has": ctx.store.has("k"),
+          "k_is_nil": if _ = ctx.store.get("k") { false } else { true },
+          "empty_has": ctx.store.has("empty"),
+          "empty_is_nil": if _ = ctx.store.get("empty") { false } else { true }
+        ]
+        rec
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError { nil },
+      (): Void | ServiceError { nil }
+    )
+
+    parent_port = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        out: Array(Record) = []
+        out
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        ctx.store["k"] = "parent"
+        ctx.store["empty"] = nil
+        extra: Record = ["k": nil]
+        res = ctx.call("/child", :get, id: "1", extra_store: extra)
+        switch res {
+          case sr: ServiceResult { return sr.rec }
+          case e: ServiceError { return e }
+        }
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError { nil },
+      (): Void | ServiceError { nil }
+    )
+
+    app = App.builder()
+      .use_service("/child", child_port)
+      .use_service("/parent", parent_port)
+      .build()
+    c = AppClient.new(app)
+    r = c.get("/parent/1")
+    t.check(r.status() == 200, "RuleContext.call parent -> child returns 200")
+    if body = r.json_record() {
+      t.check((dig_bool(body, "k_has") ?? false) && (dig_bool(body, "k_is_nil") ?? false), "RuleContext.call extra_store ['k': nil] overrides parent 'k' to nil")
+      t.check((dig_bool(body, "empty_has") ?? false) && (dig_bool(body, "empty_is_nil") ?? false), "RuleContext.call preserves parent nil store key 'empty'")
+    } else _ {
+      t.check(false, "RuleContext.call response body is JSON object")
+    }
     nil
   })
 

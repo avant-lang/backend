@@ -37,15 +37,15 @@ pub struct Cookie {
   pub secure: Bool = false
   pub same_site: SameSite = :lax
 
-fn sanitize_cookie_part(s: String): String {
-  buf = Buf.new(s.size)
-  for b in s.bytes {
-    if b > 32 && b != 59 && b != 127 {
-      buf.push_byte(b)
+  fn sanitize_cookie_part(s: String): String {
+    buf = Buf.new(s.size)
+    for b in s.bytes {
+      if b > 32 && b != 59 && b != 127 {
+        buf.push_byte(b)
+      }
     }
+    buf.to_s()
   }
-  buf.to_s()
-}
 
   pub fn to_set_cookie_header: String {
     buf = Buf.new()
@@ -366,11 +366,15 @@ pub class RuleContext {
       for k in self.store.keys() {
         if v = self.store.get(k) {
           child_store[k] = v
+        } else {
+          child_store[k] = nil
         }
       }
       for k in extra_store.keys() {
         if v = extra_store.get(k) {
           child_store[k] = v
+        } else {
+          child_store[k] = nil
         }
       }
       return (disp)(target_path, target_method, data, params, self.headers.clone_snapshot(), id, child_store)
