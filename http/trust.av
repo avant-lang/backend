@@ -40,6 +40,27 @@ pub struct IpCidr {
   }
 }
 
+fn parse_strict_uint(s: String, max_val: Int): Int? {
+  if s.size == 0 {
+    return nil
+  }
+  if s.size > 1 && s[0] == 48 {
+    return nil
+  }
+  acc = 0
+  for i in 0..s.size {
+    b = s[i]
+    if b < 48 || b > 57 {
+      return nil
+    }
+    acc = acc * 10 + (b - 48)
+    if acc > max_val {
+      return nil
+    }
+  }
+  acc
+}
+
 pub fn parse_ipv4(s: String): IpAddr? {
   parts = s.split(".")
   if parts.size != 4 {
@@ -47,17 +68,8 @@ pub fn parse_ipv4(s: String): IpAddr? {
   }
   acc = 0
   for p in parts {
-    if p.size == 0 || p.size > 3 {
-      return nil
-    }
-    if n = p.to_i() {
-      if n < 0 || n > 255 {
-        return nil
-      }
-      acc = (acc << 8) | n
-    } else {
-      return nil
-    }
+    n = parse_strict_uint(p, 255) ?? return nil
+    acc = (acc << 8) | n
   }
   IpAddr { is_v6: false, hi: 0, lo: acc }
 }
@@ -148,11 +160,8 @@ pub fn parse_cidr(spec: String): IpCidr? {
   addr_s = spec[..slash]
   pfx_s = spec[(slash + 1)..]
   ip = parse_ip(addr_s) ?? return nil
-  pfx = pfx_s.to_i() ?? return nil
   max_p = if ip.is_v6 { 128 } else { 32 }
-  if pfx < 0 || pfx > max_p {
-    return nil
-  }
+  pfx = parse_strict_uint(pfx_s, max_p) ?? return nil
   IpCidr { is_v6: ip.is_v6, hi: ip.hi, lo: ip.lo, prefix: pfx }
 }
 

@@ -347,9 +347,9 @@ fn has_provider(list: Array(String), p: String): Bool {
   false
 }
 
-fn cache_get_key(path: String, id: String): String { "alumna:get:${path}:${id}" }
+fn cache_get_key(path: String, id: String): String { "alumna:get:${path.size}:${path}:${id}" }
 fn cache_fgen_key(path: String): String { "alumna:fgen:${path}" }
-fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path}:${fp}" }
+fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path.size}:${path}:${fp}" }
 
 fn read_fgen(port: CachePort, path: String): Int | StoreError {
   switch port.get(cache_fgen_key(path)) {

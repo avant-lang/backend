@@ -3,6 +3,7 @@ import core.json_codec
 import core.msgpack
 import core.types { AnyData, Record, dig_int, dig_str, empty_record }
 import http.router { encode_record_for, encode_records_for }
+import http.trust { TrustMode, parse_cidr, parse_ipv4, resolve_remote_ip }
 import rule.builtin
 import schema.schema { Schema }
 import service.adapter { MemoryAdapter, ServicePort, cmp_any }
@@ -591,6 +592,139 @@ pub fn main {
     _ = fs.delete(db_path)
     _ = fs.delete("${db_path}-wal")
     _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  // 21. Cache key length-prefixing prevents cross-service delimiter collision
+  t.test("cache keys isolate /a and /a:b sharing a MemoryCache", () {
+    store_a = sync.Mutex(Hash(String, String)).new(["b:c": "from-a"])
+    hits_a = sync.Mutex(Array(String)).new([])
+    port_a = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        out: Array(Record) = []
+        out
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        if id = ctx.id {
+          hits_a.with (arr) { arr.push(id) }
+          found = store_a.with (m): String? { m.get(id) }
+          if v = found {
+            return ["id": id, "val": v]
+          }
+        }
+        nil
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError {
+        if id = ctx.id {
+          store_a.with (m) { _ = m.delete(id) }
+        }
+        nil
+      },
+      (): Void | ServiceError { nil }
+    )
+
+    store_ab = sync.Mutex(Hash(String, String)).new(["c": "from-ab"])
+    hits_ab = sync.Mutex(Array(String)).new([])
+    port_ab = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        out: Array(Record) = []
+        out
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        if id = ctx.id {
+          hits_ab.with (arr) { arr.push(id) }
+          found = store_ab.with (m): String? { m.get(id) }
+          if v = found {
+            return ["id": id, "val": v]
+          }
+        }
+        nil
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError {
+        if id = ctx.id {
+          store_ab.with (m) { _ = m.delete(id) }
+        }
+        nil
+      },
+      (): Void | ServiceError { nil }
+    )
+
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000)
+    app = App.builder()
+      .use_service("/a", port_a, setup: (sb: ServiceBuilder) {
+        sb.before(c_rule, on: :all)
+        sb.after(c_rule, on: :all)
+      })
+      .use_service("/a:b", port_ab, setup: (sb: ServiceBuilder) {
+        sb.before(c_rule, on: :all)
+        sb.after(c_rule, on: :all)
+      })
+      .build()
+
+    c = AppClient.new(app)
+
+    r1 = c.get("/a:b/c")
+    t.check(r1.status() == 200, "GET /a:b/c returns 200")
+    if rec1 = r1.json_record() {
+      t.check((dig_str(rec1, "val") ?? "") == "from-ab", "GET /a:b/c returns /a:b record")
+    } else _ {
+      t.check(false, "GET /a:b/c JSON decode failed")
+    }
+
+    r2 = c.get("/a/b:c")
+    t.check(r2.status() == 200, "GET /a/b:c returns 200")
+    if rec2 = r2.json_record() {
+      t.check((dig_str(rec2, "val") ?? "") == "from-a", "GET /a/b:c returns /a record without cache collision")
+    } else _ {
+      t.check(false, "GET /a/b:c JSON decode failed")
+    }
+
+    r3 = c.delete("/a/b:c")
+    t.check(r3.status() == 204, "DELETE /a/b:c returns 204")
+
+    r4 = c.get("/a:b/c")
+    t.check(r4.status() == 200, "GET /a:b/c after DELETE /a/b:c still returns 200")
+    if rec4 = r4.json_record() {
+      t.check((dig_str(rec4, "val") ?? "") == "from-ab", "GET /a:b/c still returns /a:b record")
+    } else _ {
+      t.check(false, "GET /a:b/c second JSON decode failed")
+    }
+    ab_hits = hits_ab.with (arr): Int { arr.size }
+    t.check(ab_hits == 1, "DELETE /a/b:c did not evict /a:b/c from cache")
+    nil
+  })
+
+  // 22. Strict unsigned decimal parsing in parse_ipv4, parse_cidr, and resolve_remote_ip
+  t.test("parse_ipv4, parse_cidr, and resolve_remote_ip reject signs and leading zeros", () {
+    t.check(if _ = parse_ipv4("+1.-0.0.1") { false } else { true }, "parse_ipv4 rejects signed octets +1.-0.0.1")
+    t.check(if _ = parse_ipv4("01.002.003.004") { false } else { true }, "parse_ipv4 rejects leading zeros 01.002.003.004")
+    t.check(if _ = parse_ipv4("00.0.0.0") { false } else { true }, "parse_ipv4 rejects leading zero 00.0.0.0")
+    t.check(if _ = parse_ipv4("-1.0.0.0") { false } else { true }, "parse_ipv4 rejects negative octet -1.0.0.0")
+    t.check(if _ = parse_ipv4("0.0.0.0") { true } else { false }, "parse_ipv4 accepts 0.0.0.0")
+    t.check(if _ = parse_ipv4("192.168.0.1") { true } else { false }, "parse_ipv4 accepts 192.168.0.1")
+
+    t.check(if _ = parse_cidr("10.0.0.0/+8") { false } else { true }, "parse_cidr rejects +8 prefix")
+    t.check(if _ = parse_cidr("10.0.0.0/-0") { false } else { true }, "parse_cidr rejects -0 prefix")
+    t.check(if _ = parse_cidr("10.0.0.0/08") { false } else { true }, "parse_cidr rejects leading zero 08 prefix")
+    t.check(if _ = parse_cidr("::/+64") { false } else { true }, "parse_cidr rejects +64 IPv6 prefix")
+    t.check(if _ = parse_cidr("10.0.0.0/0") { true } else { false }, "parse_cidr accepts 10.0.0.0/0")
+    t.check(if _ = parse_cidr("10.0.0.0/8") { true } else { false }, "parse_cidr accepts 10.0.0.0/8")
+    t.check(if _ = parse_cidr("::/0") { true } else { false }, "parse_cidr accepts ::/0")
+    t.check(if _ = parse_cidr("::1/128") { true } else { false }, "parse_cidr accepts ::1/128")
+
+    h_signed = HeadersView.new(["x-forwarded-for": "+1.-0.0.1"])
+    t.check(resolve_remote_ip("203.0.113.9", h_signed, :all, []) == "203.0.113.9", "resolve_remote_ip rejects signed IPv4 in X-Forwarded-For")
+    h_octal = HeadersView.new(["x-forwarded-for": "01.2.3.4"])
+    t.check(resolve_remote_ip("203.0.113.9", h_octal, :all, []) == "203.0.113.9", "resolve_remote_ip rejects leading-zero IPv4 in X-Forwarded-For")
     nil
   })
 
