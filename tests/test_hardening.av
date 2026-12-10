@@ -885,6 +885,14 @@ pub fn main {
     now_s = time.now().sec
     tok_exp_now = if s = builtin.jwt_encode(["sub": "u1", "exp": now_s], secret) { s } else _ { "" }
     t.check(if _ = builtin.jwt_verify(tok_exp_now, secret, leeway: 0) { false } else e { e.status == 401 }, "jwt_verify rejects token with exp == now")
+
+    // Explicit JSON null for exp, nbf, and iat claims must be rejected with 401 (not treated as absent)
+    tok_exp_nil = if s = builtin.jwt_encode(["sub": "u1", "exp": nil], secret) { s } else _ { "" }
+    t.check(if _ = builtin.jwt_verify(tok_exp_nil, secret) { false } else e { e.status == 401 && e.message().contains("exp") }, "jwt_verify rejects null exp claim with 401")
+    tok_nbf_nil = if s = builtin.jwt_encode(["sub": "u1", "nbf": nil], secret) { s } else _ { "" }
+    t.check(if _ = builtin.jwt_verify(tok_nbf_nil, secret) { false } else e { e.status == 401 && e.message().contains("nbf") }, "jwt_verify rejects null nbf claim with 401")
+    tok_iat_nil = if s = builtin.jwt_encode(["sub": "u1", "iat": nil], secret) { s } else _ { "" }
+    t.check(if _ = builtin.jwt_verify(tok_iat_nil, secret) { false } else e { e.status == 401 && e.message().contains("iat") }, "jwt_verify rejects null iat claim with 401")
     nil
   })
 

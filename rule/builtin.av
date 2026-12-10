@@ -901,46 +901,58 @@ pub fn jwt_verify(
 
   now_sec = time.now().sec.to_f()
   leeway_f = leeway.to_f()
-  if exp_raw = claims.get("exp") {
-    exp_f = switch exp_raw {
-      case n: Int { n.to_f() }
-      case f: Float64 {
-        if !f.is_finite() {
-          return ServiceError.unauthorized("Invalid token exp claim")
+  if claims.has("exp") {
+    exp_f = if exp_raw = claims.get("exp") {
+      switch exp_raw {
+        case n: Int { n.to_f() }
+        case f: Float64 {
+          if !f.is_finite() {
+            return ServiceError.unauthorized("Invalid token exp claim")
+          }
+          f
         }
-        f
+        else { return ServiceError.unauthorized("Invalid token exp claim") }
       }
-      else { return ServiceError.unauthorized("Invalid token exp claim") }
+    } else {
+      return ServiceError.unauthorized("Invalid token exp claim")
     }
     if now_sec >= exp_f + leeway_f {
       return ServiceError.unauthorized("Token expired")
     }
   }
-  if nbf_raw = claims.get("nbf") {
-    nbf_f = switch nbf_raw {
-      case n: Int { n.to_f() }
-      case f: Float64 {
-        if !f.is_finite() {
-          return ServiceError.unauthorized("Invalid token nbf claim")
+  if claims.has("nbf") {
+    nbf_f = if nbf_raw = claims.get("nbf") {
+      switch nbf_raw {
+        case n: Int { n.to_f() }
+        case f: Float64 {
+          if !f.is_finite() {
+            return ServiceError.unauthorized("Invalid token nbf claim")
+          }
+          f
         }
-        f
+        else { return ServiceError.unauthorized("Invalid token nbf claim") }
       }
-      else { return ServiceError.unauthorized("Invalid token nbf claim") }
+    } else {
+      return ServiceError.unauthorized("Invalid token nbf claim")
     }
     if now_sec + leeway_f < nbf_f {
       return ServiceError.unauthorized("Token not yet valid")
     }
   }
-  if iat_raw = claims.get("iat") {
-    iat_f = switch iat_raw {
-      case n: Int { n.to_f() }
-      case f: Float64 {
-        if !f.is_finite() {
-          return ServiceError.unauthorized("Invalid token iat claim")
+  if claims.has("iat") {
+    iat_f = if iat_raw = claims.get("iat") {
+      switch iat_raw {
+        case n: Int { n.to_f() }
+        case f: Float64 {
+          if !f.is_finite() {
+            return ServiceError.unauthorized("Invalid token iat claim")
+          }
+          f
         }
-        f
+        else { return ServiceError.unauthorized("Invalid token iat claim") }
       }
-      else { return ServiceError.unauthorized("Invalid token iat claim") }
+    } else {
+      return ServiceError.unauthorized("Invalid token iat claim")
     }
     if iat_f > now_sec + leeway_f {
       return ServiceError.unauthorized("Token issued in the future")
