@@ -5,6 +5,7 @@ import rule.engine { MethodScope, RuleSet }
 import service.context { HeadersView, ParamsView, RuleContext }
 import service.error { ServiceError }
 import std.http
+import std.sync
 import std.testing
 import std.time
 import testing.toolkit { AppClient, build_ctx }
@@ -119,6 +120,15 @@ pub fn main {
   int_ctx = RuleContext.new("/x", :find, provider: "internal")
   req_sess = builtin.Session.create_new(required: true)
   t.check(if _ = (req_sess.rule())(int_ctx) { false } else { true }, "session skips internal provider")
+
+  // Logger rule sanitizes CR/LF and quotes to prevent log forging
+  logged = sync.Mutex(Array(String)).new([])
+  log_rule = builtin.logger((line: String) { logged.with (xs) { xs.push(line) } })
+  log_ctx = RuleContext.new("/items", :get, id: "1\"\r\n127.0.0.1 \"POST /admin\" 200", http_method: "GET", remote_ip: "10.0.0.1")
+  log_ctx.phase = :after
+  _ = (log_rule)(log_ctx)
+  log_ok = logged.with (xs) { xs.size == 1 && !xs[0].contains("\n") && !xs[0].contains("\r") }
+  t.check(log_ok, "logger sanitizes CR/LF from resource id")
 
   t.finish()
 }
