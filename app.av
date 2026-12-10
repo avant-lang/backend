@@ -366,7 +366,12 @@ pub const class App {
       store = empty_record()
       if hr = json_codec.decode_record(sd.headers_json) {
         for k in hr.keys() {
-          if v = dig_str(hr, k) { hv.set(k, v) }
+          if v = hr.get(k) {
+            switch v {
+              case s: String { hv.set(k, s) }
+              else { }
+            }
+          }
         }
       } else _ { }
       if sr = json_codec.decode_record(sd.store_json) {
