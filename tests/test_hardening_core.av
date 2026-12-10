@@ -1,0 +1,830 @@
+import app { App, ServiceBuilder }
+import core.json_codec
+import core.types { AnyData, Record, dig_int, dig_str, empty_record }
+import http.router { headers_view_from_http }
+import http.trust { parse_cidr, resolve_remote_ip }
+import mail.mail { Mail, MemoryMailer }
+import rule.builtin
+import schema.schema { Schema, SchemaBuilder }
+import service.adapter { MemoryAdapter, cmp_any }
+import service.context { Cookie, HeadersView, ParamsView, RuleContext }
+import service.error { ServiceError }
+import service.query { Query }
+import service.sqlite_adapter { SqliteAdapter }
+import std.fs
+import std.http
+import std.sqlite
+import std.sync
+import std.testing
+import std.time
+import store.cache { MemoryCache }
+import store.error { StoreError }
+import testing.toolkit { AppClient, SocketClient, build_ctx }
+
+fn cleanup_db(path: String) {
+  _ = fs.delete(path)
+  _ = fs.delete("${path}-wal")
+  _ = fs.delete("${path}-shm")
+}
+
+fn cache_has(mc: MemoryCache, key: String): Bool {
+  switch mc.get(key) {
+    case Bytes { true }
+    else { false }
+  }
+}
+
+fn session_has(ss: builtin.MemorySessionStore, id: String): Bool {
+  switch ss.get(id) {
+    case String { true }
+    else { false }
+  }
+}
+
+fn make_dirty_str(a: String, bad_byte: Int, b: String): String {
+  buf = Buf.new()
+  buf.push_str(a)
+  buf.push_byte(bad_byte)
+  buf.push_str(b)
+  buf.to_s()
+}
+
+pub fn main {
+  t = testing.Test.new()
+
+  // 1. Reject empty JWT secret in jwt_encode / jwt_verify / jwt_rule
+  t.test("JWT rejects empty secret in encode, verify, and rule", () {
+    if _ = builtin.jwt_encode(["sub": "u1"], "") {
+      t.check(false, "jwt_encode empty secret must fail")
+    } else e {
+      t.check(e.status == 500 && e.message().contains("empty"), "jwt_encode rejects empty secret")
+    }
+
+    if _ = builtin.jwt_verify("aaa.bbb.ccc", "") {
+      t.check(false, "jwt_verify empty secret must fail")
+    } else e {
+      t.check(e.status == 500 && e.message().contains("empty"), "jwt_verify rejects empty secret")
+    }
+
+    h = spawn {
+      _ = builtin.jwt_rule("")
+      0
+    }
+    if _ = h.join() {
+      t.check(false, "jwt_rule empty secret must panic")
+    } else e {
+      t.check(e.what.contains("empty"), "jwt_rule panics on empty secret")
+    }
+    nil
+  })
+
+  // 2. Reject invalid SQLite table identifiers
+  t.test("SqliteAdapter rejects invalid table identifiers", () {
+    db_path = "/tmp/avant_alumna_hc_ident.db"
+    cleanup_db(db_path)
+
+    for bad in ["users; DROP TABLE x", "", "1bad", "bad-name", "bad space"] {
+      if _ = SqliteAdapter.create_new(db_path, bad) {
+        t.check(false, "invalid table ident must fail: ${bad}")
+      } else e {
+        t.check(e.status == 400, "invalid table ident rejected with 400: ${bad}")
+      }
+    }
+
+    if _ = SqliteAdapter.create_new(db_path, "valid_table_1") {
+      t.check(true, "valid table ident accepted")
+    } else _ {
+      t.check(false, "valid table ident must succeed")
+    }
+
+    cleanup_db(db_path)
+    nil
+  })
+
+  // 3. Set-Cookie header sanitization strips CR/LF/NUL/CTL and ';'
+  t.test("Set-Cookie header strips CR, LF, NUL, CTL, and semicolons", () {
+    dirty_name = make_dirty_str("sid\r\n;", 0, "x")
+    dirty_val = make_dirty_str("abc\n;def", 1, "g")
+    dirty_path = make_dirty_str("/a;b\r", 127, "c")
+    dirty_dom = make_dirty_str("ex.com;\n", 32, "d")
+
+    c = Cookie {
+      name: dirty_name,
+      value: dirty_val,
+      path: dirty_path,
+      domain: dirty_dom,
+      http_only: true,
+      secure: true,
+      same_site: :lax
+    }
+    hdr = c.to_set_cookie_header()
+    t.check(
+      hdr == "sidx=abcdefg; Path=/abc; Domain=ex.comd; Secure; HttpOnly; SameSite=Lax",
+      "Set-Cookie sanitized control chars and semicolons"
+    )
+    nil
+  })
+
+  // 4. MemoryMailer MailRecord mutex isolation
+  t.test("MemoryMailer isolates stored MailRecord from post-send mutations", () {
+    mailer = MemoryMailer.create_new()
+    recips = ["a@example.com"]
+    m = Mail.new("from@example.com", recips, "hello", "body", nil, nil)
+    _ = mailer.send(m)
+
+    // Mutate caller array after send()
+    recips.push("injected@example.com")
+
+    if got = mailer.get_at(0) {
+      t.check(
+        got.to.size == 1 && got.to[0] == "a@example.com",
+        "MemoryMailer stored recipients unaffected by post-send mutation"
+      )
+    } else {
+      t.check(false, "MemoryMailer.get_at(0) returned nil")
+    }
+    nil
+  })
+
+  // 5. SqliteAdapter $in / $nin / cross-type filter correctness
+  t.test("SqliteAdapter $in, $nin, and cross-type filters", () {
+    db_path = "/tmp/avant_alumna_hc_in_nin.db"
+    cleanup_db(db_path)
+
+    sc = Schema.builder().str("name").int("code", required: false).build()
+    if sa = SqliteAdapter.create_new(db_path, "items", schema: sc) {
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "int_one", "code": 1]))
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "str_one", "code": "1"]))
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "int_two", "code": 2]))
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "missing"]))
+
+      // $eq Int 1 must not match String "1"
+      if r_eq = sa.find(build_ctx("/items", :find, params: ParamsView.new([("code", "1")]))) {
+        t.check(
+          r_eq.size == 1 && (dig_str(r_eq[0], "name") ?? "") == "int_one",
+          "SqliteAdapter $eq Int 1 excludes String '1'"
+        )
+      } else _ { t.check(false, "SqliteAdapter $eq find failed") }
+
+      // $in Int [1, 2] matches int_one and int_two only
+      if r_in = sa.find(build_ctx("/items", :find, params: ParamsView.new([("code[$in]", "1,2")]))) {
+        t.check(r_in.size == 2, "SqliteAdapter $in [1,2] matches only Int 1 and 2")
+      } else _ { t.check(false, "SqliteAdapter $in find failed") }
+
+      // $nin Int [1, 2] matches str_one (different type) and missing (nil)
+      if r_nin = sa.find(build_ctx("/items", :find, params: ParamsView.new([("code[$nin]", "1,2")]))) {
+        t.check(r_nin.size == 2, "SqliteAdapter $nin [1,2] matches String '1' and missing field")
+      } else _ { t.check(false, "SqliteAdapter $nin find failed") }
+    } else _ {
+      t.check(false, "SqliteAdapter init failed")
+    }
+
+    cleanup_db(db_path)
+    nil
+  })
+
+  // 6. JWT float NumericDate (exp/nbf/iat) validation
+  t.test("JWT validates float NumericDate claims for exp, nbf, and iat", () {
+    secret = "float-jwt-secret"
+    now_f = time.now().sec.to_f()
+
+    // Valid float exp/nbf/iat
+    if tok = builtin.jwt_encode(["sub": "u1", "exp": now_f + 300.5, "nbf": now_f - 10.25, "iat": now_f - 5.5], secret) {
+      if claims = builtin.jwt_verify(tok, secret) {
+        t.check((dig_str(claims, "sub") ?? "") == "u1", "JWT accepts valid float exp/nbf/iat")
+      } else _ { t.check(false, "JWT valid float claims rejected") }
+    } else _ { t.check(false, "JWT encode valid float claims failed") }
+
+    // Expired float exp
+    if tok_exp = builtin.jwt_encode(["sub": "u1", "exp": now_f - 60.5], secret) {
+      if _ = builtin.jwt_verify(tok_exp, secret) {
+        t.check(false, "JWT expired float exp must fail")
+      } else e {
+        t.check(e.status == 401 && e.message().contains("expired"), "JWT rejects expired float exp")
+      }
+    } else _ { t.check(false, "JWT encode expired float failed") }
+
+    // Future float nbf
+    if tok_nbf = builtin.jwt_encode(["sub": "u1", "nbf": now_f + 300.5], secret) {
+      if _ = builtin.jwt_verify(tok_nbf, secret) {
+        t.check(false, "JWT future float nbf must fail")
+      } else e {
+        t.check(e.status == 401 && e.message().contains("not yet valid"), "JWT rejects future float nbf")
+      }
+    } else _ { t.check(false, "JWT encode future nbf failed") }
+
+    // Future float iat
+    if tok_iat = builtin.jwt_encode(["sub": "u1", "iat": now_f + 300.5], secret) {
+      if _ = builtin.jwt_verify(tok_iat, secret) {
+        t.check(false, "JWT future float iat must fail")
+      } else e {
+        t.check(e.status == 401 && e.message().contains("future"), "JWT rejects future float iat")
+      }
+    } else _ { t.check(false, "JWT encode future iat failed") }
+
+    // Non-numeric exp claim
+    if tok_bad = builtin.jwt_encode(["sub": "u1", "exp": "tomorrow"], secret) {
+      if _ = builtin.jwt_verify(tok_bad, secret) {
+        t.check(false, "JWT non-numeric exp must fail")
+      } else e {
+        t.check(e.status == 401, "JWT rejects non-numeric exp claim")
+      }
+    } else _ { t.check(false, "JWT encode non-numeric exp failed") }
+    nil
+  })
+
+  // 7. MemoryCache max_entries cap and eviction
+  t.test("MemoryCache enforces max_entries cap via eviction", () {
+    mc = MemoryCache.create_new(max_entries: 2)
+    _ = mc.set("k1", "v1".bytes, ttl_ms: 60000)
+    _ = mc.set("k2", "v2".bytes, ttl_ms: 60000)
+    _ = mc.set("k3", "v3".bytes, ttl_ms: 60000)
+
+    present = 0
+    if cache_has(mc, "k1") { present += 1 }
+    if cache_has(mc, "k2") { present += 1 }
+    if cache_has(mc, "k3") { present += 1 }
+    t.check(present == 2 && cache_has(mc, "k3"), "MemoryCache.set enforces max_entries == 2")
+
+    // set_nx also enforces max_entries
+    _ = mc.set_nx("k4", "v4".bytes, ttl_ms: 60000)
+    present2 = 0
+    for k in ["k1", "k2", "k3", "k4"] {
+      if cache_has(mc, k) { present2 += 1 }
+    }
+    t.check(present2 == 2 && cache_has(mc, "k4"), "MemoryCache.set_nx enforces max_entries == 2")
+    nil
+  })
+
+  // 8. SqliteAdapter.find $skip + $limit overflow guard
+  t.test("SqliteAdapter.find guards against $skip + $limit integer overflow", () {
+    db_path = "/tmp/avant_alumna_hc_overflow.db"
+    cleanup_db(db_path)
+
+    if sa = SqliteAdapter.create_new(db_path, "items") {
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "first"]))
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "second"]))
+
+      // Huge $skip near Int.max + $limit
+      if r1 = sa.find(build_ctx("/items", :find, params: ParamsView.new([("$skip", "9223372036854775800"), ("$limit", "100")]))) {
+        t.check(r1.size == 0, "SqliteAdapter huge $skip + $limit returns empty without overflow")
+      } else _ { t.check(false, "SqliteAdapter huge $skip find failed") }
+
+      // $skip=1 + huge $limit=Int.max (start + lim would wrap negative without guard)
+      if r2 = sa.find(build_ctx("/items", :find, params: ParamsView.new([("$skip", "1"), ("$limit", "9223372036854775807")]))) {
+        t.check(r2.size == 1, "SqliteAdapter $skip=1 + Int.max $limit returns 1 row without overflow")
+      } else _ { t.check(false, "SqliteAdapter huge $limit find failed") }
+    } else _ {
+      t.check(false, "SqliteAdapter init failed")
+    }
+
+    cleanup_db(db_path)
+    nil
+  })
+
+  // 9. Closed WebSocket session rejection
+  t.test("Closed WebSocket session rejects subsequent frames with 401", () {
+    ws_app = App.builder().use_memory("/items").build()
+    sock = SocketClient.open(ws_app, ws_id: 201)
+    if ok_r = sock.call(:find, "/items", id: 1) {
+      t.check(ok_r.has("result"), "open WS session processes frame")
+    } else _ { t.check(false, "open WS frame failed") }
+
+    sock.close()
+
+    if closed_r = sock.call(:find, "/items", id: 2) {
+      t.check(
+        (dig_int(closed_r, "error.status") ?? 0) == 401 && (dig_str(closed_r, "error.message") ?? "").contains("closed"),
+        "closed WS session returns 401 error frame"
+      )
+    } else _ { t.check(false, "closed WS frame decode failed") }
+    nil
+  })
+
+  // 10. Duplicate HTTP header concatenation instead of overwriting
+  t.test("Duplicate HTTP headers are concatenated instead of overwritten", () {
+    req = http.Request.build(
+      "GET",
+      "/items",
+      headers: [
+        http.Header { name: "X-Custom", value: "one" },
+        http.Header { name: "x-custom", value: "two" },
+        http.Header { name: "Cookie", value: "a=1" },
+        http.Header { name: "Cookie", value: "b=2" }
+      ],
+      peer: "127.0.0.1"
+    )
+    hv = headers_view_from_http(req)
+    t.check((hv.get("x-custom") ?? "") == "one, two", "duplicate general headers comma-joined")
+    t.check((hv.get("cookie") ?? "") == "a=1; b=2", "duplicate Cookie headers semicolon-joined")
+    nil
+  })
+
+  // 11. :patch array_schema item validation
+  t.test("Schema :patch validates array_schema items as complete records", () {
+    team_sc = Schema.builder()
+      .str("name")
+      .array_schema("members", (sb: SchemaBuilder) {
+        _ = sb.str("email", format: :email).str("role")
+      }, required: false)
+      .build()
+
+    // Missing required 'role' in array item on :patch must fail
+    errs_missing = team_sc.validate(["members": [["email": "a@example.com"]]], :patch)
+    t.check(errs_missing.size == 1 && errs_missing[0].field == "members[0].role", ":patch rejects array item missing required field")
+
+    // Invalid format in array item on :patch must fail
+    errs_fmt = team_sc.validate(["members": [["email": "not-email", "role": "dev"]]], :patch)
+    t.check(errs_fmt.size == 1 && errs_fmt[0].field == "members[0].email", ":patch rejects array item with invalid email")
+
+    // Complete valid array item passes
+    errs_ok = team_sc.validate(["members": [["email": "a@example.com", "role": "dev"]]], :patch)
+    t.check(errs_ok.size == 0, ":patch accepts complete valid array_schema items")
+    nil
+  })
+
+  // 12. Length-prefixed Query.fingerprint() collision resistance
+  t.test("Query.fingerprint resists delimiter-injection collisions", () {
+    // Under naive unprefixed concatenation, both would serialize to "f:a=[eq:x;],b=[eq:y;],"
+    q1 = Query.parse([("a", "x;],b=[eq:y")])
+    q2 = Query.parse([("a", "x"), ("b", "y")])
+    t.check(q1.fingerprint() != q2.fingerprint(), "length-prefixed query fingerprints differ on delimiter collision")
+
+    // Same query produces deterministic identical fingerprint
+    q2_dup = Query.parse([("b", "y"), ("a", "x")])
+    t.check(q2.fingerprint() == q2_dup.fingerprint(), "canonical query fingerprint is order-independent")
+    nil
+  })
+
+  // 13. Forwarded header hardening (no fallback to XFF/X-Real-IP, quoted IPv6, multiple for= tokens)
+  t.test("Forwarded header handles malformed, quoted, and multi-hop tokens safely", () {
+    c1 = parse_cidr("10.0.0.0/8") ?? panic("cidr")
+    cidrs = [c1]
+
+    // Malformed Forwarded must NOT fall through to X-Forwarded-For or X-Real-IP
+    h_bad = HeadersView.empty()
+    h_bad.set("Forwarded", "for=garbage")
+    h_bad.set("X-Forwarded-For", "203.0.113.5")
+    h_bad.set("X-Real-IP", "203.0.113.6")
+    t.check(
+      resolve_remote_ip("10.0.0.1", h_bad, :list, cidrs) == "10.0.0.1",
+      "malformed Forwarded does not fall through to XFF/X-Real-IP"
+    )
+
+    // Quoted IPv6 with port
+    h_v6 = HeadersView.empty()
+    h_v6.set("Forwarded", "for=\"[2001:db8::1]:4711\";proto=https")
+    t.check(
+      resolve_remote_ip("10.0.0.1", h_v6, :list, cidrs) == "2001:db8::1",
+      "Forwarded parses quoted IPv6 with port"
+    )
+
+    // Multiple for= hops
+    h_multi = HeadersView.empty()
+    h_multi.set("Forwarded", "for=198.51.100.7;proto=https, for=10.0.0.2")
+    t.check(
+      resolve_remote_ip("10.0.0.1", h_multi, :list, cidrs) == "198.51.100.7",
+      "Forwarded walks multiple trusted hops"
+    )
+    nil
+  })
+
+  // 14. CORS Vary: Origin header emission
+  t.test("CORS emits Vary: Origin for explicit origin allowlists", () {
+    cors_rule = builtin.cors(origins: ["https://app.example.com"])
+    cors_app = App.builder()
+      .before(cors_rule, on: :all)
+      .use_memory("/items")
+      .build()
+    c = AppClient.new(cors_app)
+
+    // Without Origin header
+    r_no_orig = c.get("/items")
+    t.check(
+      (r_no_orig.header("Vary") ?? "") == "Origin" && r_no_orig.header("Access-Control-Allow-Origin").is_nil(),
+      "CORS sets Vary: Origin even without Origin header"
+    )
+
+    // With allowed Origin header
+    r_ok = c.get("/items", headers: [http.Header { name: "Origin", value: "https://app.example.com" }])
+    t.check(
+      (r_ok.header("Vary") ?? "") == "Origin" && (r_ok.header("Access-Control-Allow-Origin") ?? "") == "https://app.example.com",
+      "CORS sets Vary: Origin and ACAO for allowed origin"
+    )
+
+    // With disallowed Origin header
+    r_bad = c.get("/items", headers: [http.Header { name: "Origin", value: "https://evil.example.com" }])
+    t.check(
+      (r_bad.header("Vary") ?? "") == "Origin" && r_bad.header("Access-Control-Allow-Origin").is_nil(),
+      "CORS sets Vary: Origin without ACAO for disallowed origin"
+    )
+    nil
+  })
+
+  // 15. Expired or unknown cookie rejected on optional-session paths
+  t.test("Optional session ignores expired or unknown cookie without authenticating", () {
+    opt_sess = builtin.Session.create_new(required: false)
+    opt_rule = opt_sess.rule()
+
+    h = HeadersView.empty()
+    h.set("Cookie", "alumna.sid=unknown-or-expired-sid")
+    ctx = RuleContext.new("/public", :get, headers: h)
+    err = (opt_rule)(ctx)
+    t.check(err.is_nil(), "optional session passes on unknown/expired cookie")
+    t.check(!ctx.store.has("session"), "optional session does not populate session store for invalid cookie")
+
+    req_sess = builtin.Session.create_new(required: true)
+    req_ctx = RuleContext.new("/private", :get, headers: h)
+    if rerr = (req_sess.rule())(req_ctx) {
+      t.check(rerr.status == 401, "required session rejects unknown/expired cookie with 401")
+    } else {
+      t.check(false, "required session must fail on invalid cookie")
+    }
+    nil
+  })
+
+  // 16. MemoryAdapter.find $skip + $limit overflow guard
+  t.test("MemoryAdapter.find guards against $skip + $limit integer overflow", () {
+    ma = MemoryAdapter.create_new()
+    _ = ma.create(build_ctx("/items", :create, data: ["name": "first"]))
+    _ = ma.create(build_ctx("/items", :create, data: ["name": "second"]))
+
+    if r1 = ma.find(build_ctx("/items", :find, params: ParamsView.new([("$skip", "9223372036854775800"), ("$limit", "100")]))) {
+      t.check(r1.size == 0, "MemoryAdapter huge $skip + $limit returns empty without overflow")
+    } else _ { t.check(false, "MemoryAdapter huge $skip find failed") }
+
+    if r2 = ma.find(build_ctx("/items", :find, params: ParamsView.new([("$skip", "1"), ("$limit", "9223372036854775807")]))) {
+      t.check(r2.size == 1, "MemoryAdapter $skip=1 + Int.max $limit returns 1 row without overflow")
+    } else _ { t.check(false, "MemoryAdapter huge $limit find failed") }
+    nil
+  })
+
+  // 17. MemoryRateLimitStore max_entries cap + eviction
+  t.test("MemoryRateLimitStore enforces max_entries cap and evicts entries", () {
+    rls = builtin.MemoryRateLimitStore.create_new(cleanup_every: 100, max_entries: 2)
+    _ = rls.hit("k1", 60)
+    _ = rls.hit("k1", 60) // count == 2
+    _ = rls.hit("k2", 60) // count == 1
+    _ = rls.hit("k3", 60) // triggers eviction of k1 or k2
+
+    c1 = switch rls.hit("k1", 60) {
+      case h: builtin.RateHit { h.count }
+      else { -1 }
+    }
+    c2 = switch rls.hit("k2", 60) {
+      case h: builtin.RateHit { h.count }
+      else { -1 }
+    }
+    // Without eviction, c1 would be 3 and c2 would be 2. With eviction, at least one restarted at 1.
+    t.check(c1 == 1 || c2 == 1, "MemoryRateLimitStore evicted an entry when max_entries was reached")
+    nil
+  })
+
+  // 18. MemorySessionStore max_entries cap + eviction
+  t.test("MemorySessionStore enforces max_entries cap and evicts entries", () {
+    ss = builtin.MemorySessionStore.create_new(default_ttl_sec: 60, cleanup_every: 100, max_entries: 2)
+    _ = ss.set("s1", "{\"u\":1}", 60)
+    _ = ss.set("s2", "{\"u\":2}", 60)
+    _ = ss.set("s3", "{\"u\":3}", 60)
+
+    alive = 0
+    if session_has(ss, "s1") { alive += 1 }
+    if session_has(ss, "s2") { alive += 1 }
+    if session_has(ss, "s3") { alive += 1 }
+    t.check(alive == 2 && session_has(ss, "s3"), "MemorySessionStore enforces max_entries == 2")
+    nil
+  })
+
+  // 19. Proxy trust chain walk stops on unparseable hop
+  t.test("Proxy trust chain walk stops at unparseable hop", () {
+    c1 = parse_cidr("10.0.0.0/8") ?? panic("cidr")
+    cidrs = [c1]
+
+    // Spoofed IP behind unparseable hop in X-Forwarded-For
+    hx = HeadersView.empty()
+    hx.set("X-Forwarded-For", "203.0.113.9, garbage-hop, 10.0.0.2")
+    t.check(
+      resolve_remote_ip("10.0.0.1", hx, :list, cidrs) == "10.0.0.2",
+      "XFF trust chain stops at unparseable hop instead of trusting spoofed IP"
+    )
+
+    // Spoofed IP behind unparseable hop in Forwarded
+    hf = HeadersView.empty()
+    hf.set("Forwarded", "for=203.0.113.9, for=bad-hop, for=10.0.0.2")
+    t.check(
+      resolve_remote_ip("10.0.0.1", hf, :list, cidrs) == "10.0.0.2",
+      "Forwarded trust chain stops at unparseable hop"
+    )
+    nil
+  })
+
+  // 20. Stale session and cache keys cleared in ctx.store across WebSocket frames
+  t.test("Stale session and cache keys cleared in ctx.store across frames", () {
+    // Cache rule clears stale alumna.cache.hit / alumna.cache.fgen on :before
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000, skip_providers: ["internal"])
+    c_ctx = RuleContext.new("/items", :find, provider: "internal")
+    c_ctx.store["alumna.cache.hit"] = true
+    c_ctx.store["alumna.cache.fgen"] = 42
+    _ = (c_rule)(c_ctx)
+    t.check(
+      !c_ctx.store.has("alumna.cache.hit") && !c_ctx.store.has("alumna.cache.fgen"),
+      "cache rule clears stale alumna.cache.hit and alumna.cache.fgen on :before"
+    )
+
+    // Optional session rule clears stale session and alumna.sid when cookie missing or expired
+    sess = builtin.Session.create_new(required: false)
+    s_rule = sess.rule()
+
+    s_ctx1 = RuleContext.new("/items", :find)
+    s_ctx1.store["session"] = ["user": "stale"]
+    s_ctx1.store["alumna.sid"] = "old-sid"
+    _ = (s_rule)(s_ctx1)
+    t.check(
+      !s_ctx1.store.has("session") && !s_ctx1.store.has("alumna.sid"),
+      "session rule clears stale store keys when cookie is missing"
+    )
+
+    h_exp = HeadersView.empty()
+    h_exp.set("Cookie", "alumna.sid=expired-sid")
+    s_ctx2 = RuleContext.new("/items", :find, headers: h_exp)
+    s_ctx2.store["session"] = ["user": "stale"]
+    s_ctx2.store["alumna.sid"] = "old-sid"
+    _ = (s_rule)(s_ctx2)
+    t.check(
+      !s_ctx2.store.has("session") && !s_ctx2.store.has("alumna.sid"),
+      "session rule clears stale store keys when cookie is expired/unknown"
+    )
+    nil
+  })
+
+  // 21. Duplicate and mixed-case upgrade headers preserved via HeadersView.to_record()
+  t.test("WebSocket upgrade preserves duplicate and mixed-case headers via HeadersView.to_record", () {
+    hv = HeadersView.empty()
+    hv.set("X-Trace", "t1")
+    rec = hv.to_record()
+    t.check((dig_str(rec, "x-trace") ?? "") == "t1", "HeadersView.to_record preserves normalized headers")
+
+    seen_roles = sync.Mutex(Array(String)).new([])
+    ws_app = App.builder()
+      .use_memory("/items", setup: (sb: ServiceBuilder) {
+        sb.before((ctx: RuleContext): ServiceError? {
+          if v = ctx.headers.get("X-Role") {
+            seen_roles.with (arr) { arr.push(v) }
+          }
+          nil
+        }, on: :find)
+      })
+      .build()
+
+    sock = SocketClient.open(
+      ws_app,
+      ws_id: 202,
+      headers: [
+        http.Header { name: "X-Role", value: "reader" },
+        http.Header { name: "x-role", value: "writer" }
+      ]
+    )
+    _ = sock.call(:find, "/items", id: 1)
+    sock.close()
+
+    got = seen_roles.with (arr): String {
+      if arr.size > 0 { return arr[arr.size - 1] }
+      ""
+    }
+    t.check(got == "reader, writer", "WS upgrade preserves duplicate mixed-case headers")
+    nil
+  })
+
+  // 22. cmp_any distinct type weights, 64-bit Int precision, Array/Hash comparison, and shared matches_condition in SqliteAdapter
+  t.test("cmp_any type weights, 64-bit Int precision, Array/Hash ordering, and SqliteAdapter array match", () {
+    // Distinct type weights: nil < Bool < Int/Float < String < Time < Bytes < Array < Hash
+    t0 = time.Time.parse_iso("2026-01-01T00:00:00Z") ?? time.now()
+    arr1: Array(AnyData) = [1, 2]
+    arr2: Array(AnyData) = [1, 3]
+    arr3: Array(AnyData) = [1]
+    h1: Record = ["a": 1]
+    h2: Record = ["a": 2]
+    h3: Record = ["b": 2, "a": 1]
+    h4: Record = ["a": 1, "b": 2]
+
+    t.check(cmp_any(nil, false) < 0, "cmp_any nil < Bool")
+    t.check(cmp_any(true, 1) < 0, "cmp_any Bool < Int (true != 1)")
+    t.check(cmp_any(1, "1") < 0, "cmp_any Int < String")
+    t.check(cmp_any("z", t0) < 0, "cmp_any String < Time")
+    t.check(cmp_any(t0, "a".bytes) < 0, "cmp_any Time < Bytes")
+    t.check(cmp_any("z".bytes, arr1) < 0, "cmp_any Bytes < Array")
+    t.check(cmp_any(arr1, h1) < 0, "cmp_any Array < Hash")
+
+    // 64-bit Int precision (> 2^53)
+    big_a = 9007199254740992
+    big_b = 9007199254740993
+    t.check(cmp_any(big_a, big_b) < 0 && cmp_any(big_b, big_a) > 0, "cmp_any preserves 64-bit Int precision above 2^53")
+
+    // Structural Array / Hash comparison
+    t.check(cmp_any(arr1, arr2) < 0 && cmp_any(arr3, arr1) < 0 && cmp_any(arr1, arr1) == 0, "cmp_any compares Arrays structurally")
+    t.check(cmp_any(h1, h2) < 0 && cmp_any(h3, h4) == 0, "cmp_any compares Hashes structurally")
+
+    // Shared matches_condition in SqliteAdapter supports array element matching
+    db_path = "/tmp/avant_alumna_hc_arr_match.db"
+    cleanup_db(db_path)
+    if sa = SqliteAdapter.create_new(db_path, "posts") {
+      _ = sa.create(build_ctx("/posts", :create, data: ["title": "one", "tags": ["avant", "alumna"]]))
+      _ = sa.create(build_ctx("/posts", :create, data: ["title": "two", "tags": ["other"]]))
+      if res = sa.find(build_ctx("/posts", :find, params: ParamsView.new([("tags", "alumna")]))) {
+        t.check(res.size == 1 && (dig_str(res[0], "title") ?? "") == "one", "SqliteAdapter matches array elements via shared matches_condition")
+      } else _ { t.check(false, "SqliteAdapter array element find failed") }
+    } else _ {
+      t.check(false, "SqliteAdapter init failed")
+    }
+    cleanup_db(db_path)
+    nil
+  })
+
+  // 23. :patch promoted to :create for nested hash sub-schemas
+  t.test("Schema :patch promotes nested hash sub-schema validation to :create", () {
+    acct_sc = Schema.builder()
+      .str("name")
+      .hash("billing", (sb: SchemaBuilder) {
+        _ = sb.str("plan").str("currency")
+      }, required: false)
+      .build()
+
+    // Missing required 'currency' inside nested hash on :patch must fail
+    errs_bad = acct_sc.validate(["billing": ["plan": "pro"]], :patch)
+    t.check(errs_bad.size == 1 && errs_bad[0].field == "billing.currency", ":patch rejects nested hash missing required field")
+
+    // Complete nested hash on :patch succeeds
+    errs_ok = acct_sc.validate(["billing": ["plan": "pro", "currency": "USD"]], :patch)
+    t.check(errs_ok.size == 0, ":patch accepts complete nested hash")
+    nil
+  })
+
+  // 24. Canonical numeric IDs and SQLite prepare/step error propagation
+  t.test("SqliteAdapter enforces canonical numeric IDs and propagates prepare/step errors", () {
+    db_path = "/tmp/avant_alumna_hc_canon.db"
+    cleanup_db(db_path)
+
+    if sa = SqliteAdapter.create_new(db_path, "items") {
+      _ = sa.create(build_ctx("/items", :create, data: ["name": "one"]))
+
+      // Non-canonical numeric IDs must return nil (not found) on get
+      for non_canon in ["01", "+1", " 1", "1 ", "-1"] {
+        switch sa.get(build_ctx("/items", :get, id: non_canon)) {
+          case nil { t.check(true, "SqliteAdapter.get rejects non-canonical ID '${non_canon}'") }
+          else { t.check(false, "SqliteAdapter.get must return nil on '${non_canon}'") }
+        }
+      }
+      if _ = sa.update(build_ctx("/items", :update, id: "01", data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.update must 404 on '01'")
+      } else e { t.check(e.status == 404, "SqliteAdapter.update rejects non-canonical ID '01'") }
+
+      if _ = sa.patch(build_ctx("/items", :patch, id: "01", data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.patch must 404 on '01'")
+      } else e { t.check(e.status == 404, "SqliteAdapter.patch rejects non-canonical ID '01'") }
+
+      switch sa.remove(build_ctx("/items", :remove, id: "01")) {
+        case e: ServiceError { t.check(e.status == 404, "SqliteAdapter.remove rejects non-canonical ID '01'") }
+        else { t.check(false, "SqliteAdapter.remove must 404 on '01'") }
+      }
+
+      // Replace table schema so prepare/step fails on missing 'doc' / 'id' columns
+      if db = sqlite.open(db_path) {
+        _ = db.exec("DROP TABLE items; CREATE TABLE items (other INTEGER);")
+        _ = db.close()
+      } else _ { t.check(false, "failed to open sqlite db for schema break") }
+
+      switch sa.get(build_ctx("/items", :get, id: "1")) {
+        case e: ServiceError { t.check(e.status == 500, "SqliteAdapter.get propagates prepare error as 500") }
+        else { t.check(false, "SqliteAdapter.get must 500 on broken table") }
+      }
+      if _ = sa.find(build_ctx("/items", :find)) {
+        t.check(false, "SqliteAdapter.find must 500 on broken table")
+      } else e { t.check(e.status == 500, "SqliteAdapter.find propagates prepare error as 500") }
+
+      if _ = sa.create(build_ctx("/items", :create, data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.create must 500 on broken table")
+      } else e { t.check(e.status == 500, "SqliteAdapter.create propagates prepare error as 500") }
+
+      if _ = sa.update(build_ctx("/items", :update, id: "1", data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.update must 500 on broken table")
+      } else e { t.check(e.status == 500, "SqliteAdapter.update propagates prepare error as 500") }
+
+      if _ = sa.patch(build_ctx("/items", :patch, id: "1", data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.patch must 500 on broken table")
+      } else e { t.check(e.status == 500, "SqliteAdapter.patch propagates prepare error as 500") }
+
+      switch sa.remove(build_ctx("/items", :remove, id: "1")) {
+        case e: ServiceError { t.check(e.status == 500, "SqliteAdapter.remove propagates prepare error as 500") }
+        else { t.check(false, "SqliteAdapter.remove must 500 on broken table") }
+      }
+    } else _ {
+      t.check(false, "SqliteAdapter init failed")
+    }
+
+    cleanup_db(db_path)
+    nil
+  })
+
+  // 25. Non-expiring generation counters preserved during MemoryCache.evict_if_full
+  t.test("MemoryCache preserves non-expiring generation counters during eviction", () {
+    mc = MemoryCache.create_new(max_entries: 2)
+    _ = mc.incr("gen_counter") // expires_at == 0
+    _ = mc.set("ttl_1", "v1".bytes, ttl_ms: 60000)
+    _ = mc.set("ttl_2", "v2".bytes, ttl_ms: 60000)
+    _ = mc.set("ttl_3", "v3".bytes, ttl_ms: 60000)
+
+    gen_val = switch mc.get("gen_counter") {
+      case bs: Bytes { String.from_utf8(bs) ?? "" }
+      else { "" }
+    }
+    t.check(gen_val == "1", "non-expiring generation counter preserved across evictions")
+    nil
+  })
+
+  // 26. Stale JWT/session store cleared on auth failure / corrupt session
+  t.test("Auth failure and corrupt session clear stale ctx.store entries", () {
+    // Corrupt session payload in store
+    ss = builtin.MemorySessionStore.create_new()
+    _ = ss.set("corrupt-sid", "{not-valid-json", 60)
+    sess = builtin.Session.create_new(store: ss.to_port(), required: true)
+    h_sess = HeadersView.empty()
+    h_sess.set("Cookie", "alumna.sid=corrupt-sid")
+    s_ctx = RuleContext.new("/secret", :get, headers: h_sess)
+    s_ctx.store["session"] = ["user": "stale"]
+    s_ctx.store["alumna.sid"] = "old-sid"
+
+    if serr = (sess.rule())(s_ctx) {
+      t.check(
+        serr.status == 401 && !s_ctx.store.has("session") && !s_ctx.store.has("alumna.sid"),
+        "corrupt session returns 401 and clears stale session and alumna.sid"
+      )
+    } else {
+      t.check(false, "corrupt session must return 401")
+    }
+
+    // JWT auth failure clears stale jwt store key in ctx.store
+    jr = builtin.jwt_rule("topsecret")
+    h_jwt = HeadersView.empty()
+    h_jwt.set("Authorization", "Bearer invalid.jwt.token")
+    j_ctx = RuleContext.new("/secret", :get, headers: h_jwt)
+    j_ctx.store["jwt"] = ["sub": "stale-admin"]
+
+    if jerr = (jr)(j_ctx) {
+      t.check(
+        jerr.status == 401 && !j_ctx.store.has("jwt"),
+        "JWT auth failure returns 401 and clears stale jwt store key"
+      )
+    } else {
+      t.check(false, "invalid JWT must return 401")
+    }
+    nil
+  })
+
+  // 27. Total-ordering of NaN in cmp_any
+  t.test("cmp_any establishes a consistent total order for NaN", () {
+    nan = 0.0 / 0.0
+    ninf = -1.0 / 0.0
+    t.check(cmp_any(nan, nan) == 0, "cmp_any(NaN, NaN) == 0")
+    t.check(cmp_any(nan, 1.0) == -1 && cmp_any(1.0, nan) == 1, "cmp_any(NaN, 1.0) antisymmetric")
+    t.check(cmp_any(nan, ninf) == -1 && cmp_any(ninf, nan) == 1, "cmp_any(NaN, -Inf) consistent")
+    t.check(cmp_any(nan, 0) == -1 && cmp_any(0, nan) == 1, "cmp_any(NaN, Int 0) consistent")
+    nil
+  })
+
+  // 28. SqliteAdapter.update checks 404 (missing row) before 422 (unique constraint violation)
+  t.test("SqliteAdapter.update returns 404 before 422 on missing row with duplicate unique value", () {
+    db_path = "/tmp/avant_alumna_hc_404_422.db"
+    cleanup_db(db_path)
+
+    sc = Schema.builder().str("email", unique: true).build()
+    if sa = SqliteAdapter.create_new(db_path, "users", schema: sc) {
+      _ = sa.create(build_ctx("/users", :create, data: ["email": "taken@example.com"]))
+      id2 = ""
+      if r2 = sa.create(build_ctx("/users", :create, data: ["email": "other@example.com"])) {
+        id2 = dig_str(r2, "id") ?? ""
+      } else _ { }
+
+      // Updating a non-existent ID with a duplicate unique email must return 404, not 422
+      if _ = sa.update(build_ctx("/users", :update, id: "999", data: ["email": "taken@example.com"])) {
+        t.check(false, "update missing row must fail")
+      } else e {
+        t.check(e.status == 404, "SqliteAdapter.update returns 404 before 422 for missing row")
+      }
+
+      // Updating an existing ID with a duplicate unique email still returns 422
+      if _ = sa.update(build_ctx("/users", :update, id: id2, data: ["email": "taken@example.com"])) {
+        t.check(false, "update existing row with duplicate unique email must fail")
+      } else e {
+        t.check(e.status == 422, "SqliteAdapter.update returns 422 for existing row duplicate unique value")
+      }
+    } else _ {
+      t.check(false, "SqliteAdapter init failed")
+    }
+
+    cleanup_db(db_path)
+    nil
+  })
+
+  t.finish()
+}
