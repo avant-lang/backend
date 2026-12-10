@@ -238,6 +238,9 @@ class Reader {
     self.need(8)?
     v = self.data.read_f64_be(self.pos)
     self.pos += 8
+    if !v.is_finite() {
+      return CodecError { msg: "Malformed MessagePack: non-finite float" }
+    }
     v
   }
 

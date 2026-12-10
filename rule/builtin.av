@@ -401,7 +401,7 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
           }
         }
       } else if ctx.result.kind == :record {
-        rid = ctx.id ?? (dig_str(ctx.result.rec, "id") ?? "")
+        rid = if ctx.method == :create { dig_str(ctx.result.rec, "id") ?? "" } else { ctx.id ?? (dig_str(ctx.result.rec, "id") ?? "") }
         if rid.size > 0 {
           if enc = json_codec.encode_record(ctx.result.rec) {
             switch port.set(cache_get_key(ctx.path, rid), enc.bytes, ttl_ms) {

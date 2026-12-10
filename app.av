@@ -323,6 +323,11 @@ pub const class App {
           else { }
         }
       }
+      if m == :create || m == :find {
+        if _ = rid {
+          return encode_ws_error(req_id, ServiceError.bad_request("${m.to_s()} does not accept a resource id"))
+        }
+      }
       data = empty_record()
       if dv = frame.get("data") {
         switch dv {

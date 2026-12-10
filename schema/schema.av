@@ -367,7 +367,7 @@ pub fn matches_type(val: AnyData, kind: FieldType): Bool {
     }
     case float_t {
       switch val {
-        case Float64 { true }
+        case f: Float64 { f.is_finite() }
         case Int { true }
         else { false }
       }
