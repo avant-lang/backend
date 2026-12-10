@@ -149,6 +149,23 @@ pub class HeadersView {
     }
   }
 
+  pub fn to_record: Record {
+    out = empty_record()
+    for k in self.base.keys() {
+      if v = self.base.get(k) {
+        out[k] = v
+      }
+    }
+    if ov = self.overlay {
+      for k in ov.keys() {
+        if v = ov.get(k) {
+          out[k] = v
+        }
+      }
+    }
+    out
+  }
+
   pub fn clone_snapshot: HeadersView {
     out = Hash(String, String).new()
     for k in self.base.keys() {

@@ -272,13 +272,7 @@ pub const class App {
     cid = random.uuid4()
     hv = headers_view_from_http(req)
     rip = resolve_remote_ip(req.peer(), hv, self.trust_mode, self.trusted_cidrs)
-    hrec = empty_record()
-    hs = req.headers()
-    for i in 0..hs.count() {
-      k = hs.name_at(i) ?? ""
-      v = hs.value_at(i) ?? ""
-      if k.size > 0 { hrec[k] = v }
-    }
+    hrec = hv.to_record()
     hjson = if s = json_codec.encode_record(hrec) { s } else _ { "{}" }
     srec: Record = ["connection_id": cid]
     sjson = if s = json_codec.encode_record(srec) { s } else _ { "{}" }
