@@ -116,18 +116,17 @@ pub const class SqliteAdapter {
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
       if rid == ignore_id { continue }
-      if existing = json_codec.decode_record(stmt.col_text(1)) {
-        for uf in self.unique_fields {
-          if cv = dig(candidate, uf) {
-            if ev = dig(existing, uf) {
-              if cmp_any(cv, ev) == 0 {
-                det: Record = [uf: "already exists"]
-                return ServiceError.unprocessable("Duplicate value for '${uf}'", det)
-              }
+      existing = if r = json_codec.decode_record(stmt.col_text(1)) { r } else _ { return ServiceError.internal("failed to decode stored record") }
+      for uf in self.unique_fields {
+        if cv = dig(candidate, uf) {
+          if ev = dig(existing, uf) {
+            if cmp_any(cv, ev) == 0 {
+              det: Record = [uf: "already exists"]
+              return ServiceError.unprocessable("Duplicate value for '${uf}'", det)
             }
           }
         }
-      } else _ { }
+      }
     }
     nil
   }
@@ -144,20 +143,19 @@ pub const class SqliteAdapter {
       has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
-      if rec = json_codec.decode_record(stmt.col_text(1)) {
-        rec["id"] = rid
-        ok = true
-        for field in filters.keys() {
-          for cond in filters.get(field) ?? [] {
-            if !matches_condition(rec, field, cond) {
-              ok = false
-              break
-            }
+      rec = if r = json_codec.decode_record(stmt.col_text(1)) { r } else _ { return ServiceError.internal("failed to decode stored record") }
+      rec["id"] = rid
+      ok = true
+      for field in filters.keys() {
+        for cond in filters.get(field) ?? [] {
+          if !matches_condition(rec, field, cond) {
+            ok = false
+            break
           }
-          if !ok { break }
         }
-        if ok { matched.push(rec) }
-      } else _ { }
+        if !ok { break }
+      }
+      if ok { matched.push(rec) }
     }
     sort_sqlite_records(matched, q.sort)
     start = q.skip ?? 0
@@ -187,7 +185,7 @@ pub const class SqliteAdapter {
       rec["id"] = id_str
       return rec
     } else _ {
-      return nil
+      return ServiceError.internal("failed to decode stored record")
     }
   }
 
@@ -198,16 +196,18 @@ pub const class SqliteAdapter {
       _ = lock
       db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
       defer db.close()
-      if cand = json_codec.decode_record(raw_json) {
-        if uerr = self.check_unique_db(db, cand, "") {
-          return if uerr.status == 422 { -422 } else { -500 }
-        }
-      } else _ { }
+      cand = if r = json_codec.decode_record(raw_json) { r } else _ { return -400 }
+      if uerr = self.check_unique_db(db, cand, "") {
+        return if uerr.status == 422 { -422 } else { -500 }
+      }
       stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else _ { return -500 }
       defer stmt.close()
       _ = stmt.bind_text(1, raw_json)
       if _ = stmt.step() { } else _ { return -500 }
       db.last_insert_rowid()
+    }
+    if new_id == -400 {
+      return ServiceError.bad_request("invalid record payload")
     }
     if new_id == -422 {
       return ServiceError.unprocessable("Duplicate unique value")
@@ -215,7 +215,7 @@ pub const class SqliteAdapter {
     if new_id <= 0 {
       return ServiceError.internal("sqlite insert failed")
     }
-    out = if r = json_codec.decode_record(raw_json) { r } else _ { empty_record() }
+    out = if r = json_codec.decode_record(raw_json) { r } else _ { return ServiceError.internal("failed to decode created record") }
     out["id"] = "${new_id}"
     out
   }
@@ -238,11 +238,10 @@ pub const class SqliteAdapter {
       if !exists {
         return 0
       }
-      if cand = json_codec.decode_record(raw_json) {
-        if uerr = self.check_unique_db(db, cand, id_str) {
-          return if uerr.status == 422 { -422 } else { -500 }
-        }
-      } else _ { }
+      cand = if r = json_codec.decode_record(raw_json) { r } else _ { return -400 }
+      if uerr = self.check_unique_db(db, cand, id_str) {
+        return if uerr.status == 422 { -422 } else { -500 }
+      }
       stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return -500 }
       defer stmt.close()
       _ = stmt.bind_text(1, raw_json)
@@ -250,10 +249,11 @@ pub const class SqliteAdapter {
       if _ = stmt.step() { } else _ { return -500 }
       db.changes()
     }
+    if rc == -400 { return ServiceError.bad_request("invalid record payload") }
     if rc == -422 { return ServiceError.unprocessable("Duplicate unique value") }
     if rc == -500 { return ServiceError.internal("sqlite update failed") }
     if rc <= 0 { return ServiceError.not_found() }
-    out = if r = json_codec.decode_record(raw_json) { r } else _ { empty_record() }
+    out = if r = json_codec.decode_record(raw_json) { r } else _ { return ServiceError.internal("failed to decode updated record") }
     out["id"] = id_str
     out
   }
@@ -278,8 +278,8 @@ pub const class SqliteAdapter {
       }
       existing_raw = sel.col_text(0)
       _ = sel.close()
-      merged = if r = json_codec.decode_record(existing_raw) { r } else _ { empty_record() }
-      delta = if r = json_codec.decode_record(delta_json) { r } else _ { empty_record() }
+      merged = if r = json_codec.decode_record(existing_raw) { r } else _ { return "ERR:500" }
+      delta = if r = json_codec.decode_record(delta_json) { r } else _ { return "ERR:400" }
       if unset_v = delta.get("$unset") {
         switch unset_v {
           case uh: Hash(String, AnyData) {
@@ -297,7 +297,7 @@ pub const class SqliteAdapter {
       if uerr = self.check_unique_db(db, merged, id_str) {
         return if uerr.status == 422 { "ERR:422" } else { "ERR:500" }
       }
-      enc = if s = json_codec.encode_record(merged) { s } else _ { "{}" }
+      enc = if s = json_codec.encode_record(merged) { s } else _ { return "ERR:500" }
       upd = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return "ERR:500" }
       defer upd.close()
       _ = upd.bind_text(1, enc)
@@ -306,10 +306,11 @@ pub const class SqliteAdapter {
       if db.changes() <= 0 { return "ERR:404" }
       enc
     }
+    if merged_json == "ERR:400" { return ServiceError.bad_request("invalid patch payload") }
     if merged_json == "ERR:404" { return ServiceError.not_found() }
     if merged_json == "ERR:422" { return ServiceError.unprocessable("Duplicate unique value") }
     if merged_json == "ERR:500" { return ServiceError.internal("sqlite patch failed") }
-    out = if r = json_codec.decode_record(merged_json) { r } else _ { empty_record() }
+    out = if r = json_codec.decode_record(merged_json) { r } else _ { return ServiceError.internal("failed to decode patched record") }
     out["id"] = id_str
     out
   }

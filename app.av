@@ -396,11 +396,20 @@ pub const class App {
       self.dispatch(svc, ctx)
 
       // Persist updated session store back for subsequent frames on this socket
-      new_sjson = if s = json_codec.encode_record(ctx.store) { s } else _ { sd.store_json }
-      updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: new_sjson }
-      self.ws_sessions.with (st) {
-        if st.by_ws_id.has(ws_id) {
-          st.by_ws_id[ws_id] = updated
+      if s = json_codec.encode_record(ctx.store) {
+        updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: s }
+        self.ws_sessions.with (st) {
+          if st.by_ws_id.has(ws_id) {
+            st.by_ws_id[ws_id] = updated
+          }
+        }
+      } else _ {
+        // Store cannot be encoded: clear persisted session store rather than reverting to stale auth state
+        updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: "{}" }
+        self.ws_sessions.with (st) {
+          if st.by_ws_id.has(ws_id) {
+            st.by_ws_id[ws_id] = updated
+          }
         }
       }
 
@@ -481,7 +490,7 @@ fn encode_ws_ok(req_id: AnyData, res: ServiceResult): String {
     }
     case empty { out["result"] = nil }
   }
-  if s = json_codec.encode_record(out) { s } else _ { "{\"result\":null}" }
+  if s = json_codec.encode_record(out) { s } else _ { encode_ws_error(req_id, ServiceError.internal("Failed to encode response")) }
 }
 
 pub class AppBuilder {

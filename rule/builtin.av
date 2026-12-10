@@ -421,7 +421,12 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
               case StoreError { return ServiceError.internal("cache store error") }
               else { }
             }
-          } else _ { }
+          } else _ {
+            switch port.delete(cache_get_key(ctx.path, rid)) {
+              case StoreError { return ServiceError.internal("cache store error") }
+              else { }
+            }
+          }
         }
       }
       return nil

@@ -63,10 +63,11 @@ pub fn decode_body(kind: SerializerKind, body: Bytes): Record | ServiceError {
   }
 }
 
-pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes {
+pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes | CodecError {
   switch kind {
     case json {
-      if s = json_codec.encode_record(r) { return s.bytes } else _ { return "{}".bytes }
+      s = json_codec.encode_record(r)?
+      return s.bytes
     }
     case msgpack {
       return msgpack.encode_record(r)
@@ -74,10 +75,11 @@ pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes {
   }
 }
 
-pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes {
+pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes | CodecError {
   switch kind {
     case json {
-      if s = json_codec.encode_records(rs) { return s.bytes } else _ { return "[]".bytes }
+      s = json_codec.encode_records(rs)?
+      return s.bytes
     }
     case msgpack {
       return msgpack.encode_records(rs)
@@ -98,7 +100,7 @@ pub fn write_error_response(err: ServiceError, out_kind: SerializerKind): http.R
   if det = err.details {
     body_rec["details"] = det
   }
-  bs = encode_record_for(out_kind, body_rec)
+  bs = if b = encode_record_for(out_kind, body_rec) { b } else _ { "{\"error\":\"Internal server error\"}".bytes }
   http.Response.bytes(bs, err.status).header("Content-Type", out_kind.content_type())
 }
 
@@ -113,7 +115,7 @@ pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response
     if st == 204 || st == 304 {
       http.Response.text("", st).header("Content-Type", "")
     } else {
-      bs = switch ctx.result.kind {
+      bs_res: Bytes | CodecError = switch ctx.result.kind {
         case record { encode_record_for(out_kind, ctx.result.rec) }
         case list { encode_records_for(out_kind, ctx.result.list) }
         case empty {
@@ -126,7 +128,11 @@ pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response
           }
         }
       }
-      http.Response.bytes(bs, st).header("Content-Type", out_kind.content_type())
+      if bs = bs_res {
+        http.Response.bytes(bs, st).header("Content-Type", out_kind.content_type())
+      } else _ {
+        write_error_response(ServiceError.internal("Failed to encode response"), out_kind)
+      }
     }
   }
 

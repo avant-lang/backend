@@ -436,32 +436,44 @@ class MemState {
     buf.to_bytes()
   }
 
-  pub fn find_dup_field(unique_fields: Array(String), candidate_bs: Bytes, ignore_id: String): String? {
-    if candidate = msgpack.decode_record(candidate_bs) {
-      for uf in unique_fields {
-        if cval = dig(candidate, uf) {
-          for ek in self.store.keys() {
-            if ek == ignore_id {
-              continue
+  pub fn find_dup_field(unique_fields: Array(String), candidate_bs: Bytes, ignore_id: String): MemDupCheck {
+    candidate = if r = msgpack.decode_record(candidate_bs) {
+      r
+    } else e {
+      return MemDupCheck { err_status: 400, err_msg: e.message() }
+    }
+    for uf in unique_fields {
+      if cval = dig(candidate, uf) {
+        for ek in self.store.keys() {
+          if ek == ignore_id {
+            continue
+          }
+          if bs = self.store.get(ek) {
+            existing = if er = msgpack.decode_record(bs) {
+              er
+            } else _ {
+              return MemDupCheck { err_status: 500, err_msg: "failed to decode stored record" }
             }
-            if bs = self.store.get(ek) {
-              if existing = msgpack.decode_record(bs) {
-                if eval = dig(existing, uf) {
-                  if cmp_any(cval, eval) == 0 {
-                    return uf
-                  }
-                }
-              } else _ { }
+            if eval = dig(existing, uf) {
+              if cmp_any(cval, eval) == 0 {
+                return MemDupCheck { dup: uf }
+              }
             }
           }
         }
       }
-    } else _ { }
-    nil
+    }
+    MemDupCheck { }
   }
 }
 
-fn unpack_records(packed: Bytes): Array(Record) {
+struct MemDupCheck {
+  pub dup: String? = nil
+  pub err_status: Int = 0
+  pub err_msg: String = ""
+}
+
+fn unpack_records(packed: Bytes): Array(Record) | ServiceError {
   out: Array(Record) = []
   if packed.size < 4 {
     return out
@@ -479,7 +491,9 @@ fn unpack_records(packed: Bytes): Array(Record) {
     }
     if rec = msgpack.decode_record(packed.slice(off, off + n)) {
       out.push(rec)
-    } else _ { }
+    } else _ {
+      return ServiceError.internal("failed to decode stored record")
+    }
     off += n
   }
   out
@@ -509,7 +523,7 @@ pub const class MemoryAdapter {
     if filters.size == 0 && q.sort.size == 0 {
       lim = q.limit
       packed = self.state.with (st): Bytes { st.snapshot_range_packed(start, lim) }
-      snap = unpack_records(packed)
+      snap = unpack_records(packed)?
       if q.select.size == 0 {
         return snap
       }
@@ -521,7 +535,7 @@ pub const class MemoryAdapter {
       return out
     }
     packed = self.state.with (st): Bytes { st.snapshot_packed() }
-    snap = unpack_records(packed)
+    snap = unpack_records(packed)?
     matched: Array(Record) = []
     if filters.size == 0 {
       matched = snap
@@ -575,7 +589,7 @@ pub const class MemoryAdapter {
         if rec = msgpack.decode_record(bs) {
           return rec
         } else _ {
-          return nil
+          return ServiceError.internal("failed to decode stored record")
         }
       }
       return nil
@@ -591,13 +605,20 @@ pub const class MemoryAdapter {
       } else e {
         return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
       }
-      if dup = st.find_dup_field(self.unique_fields, raw_in, "") {
+      dchk = st.find_dup_field(self.unique_fields, raw_in, "")
+      if dchk.err_status != 0 {
+        return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
       id = "${st.next_id}"
-      st.next_id += 1
       cand["id"] = id
       enc = msgpack.encode_record(cand)
+      if _ = msgpack.decode_record(enc) { } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      st.next_id += 1
       st.store[id] = enc
       MemOpResult { ok: true, data: enc }
     }
@@ -623,11 +644,18 @@ pub const class MemoryAdapter {
       } else e {
         return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
       }
-      if dup = st.find_dup_field(self.unique_fields, raw_in, id) {
+      dchk = st.find_dup_field(self.unique_fields, raw_in, id)
+      if dchk.err_status != 0 {
+        return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
       cand["id"] = id
       enc = msgpack.encode_record(cand)
+      if _ = msgpack.decode_record(enc) { } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
       st.store[id] = enc
       MemOpResult { ok: true, data: enc }
     }
@@ -680,7 +708,14 @@ pub const class MemoryAdapter {
         }
         merged["id"] = id
         enc = msgpack.encode_record(merged)
-        if dup = st.find_dup_field(self.unique_fields, enc, id) {
+        if _ = msgpack.decode_record(enc) { } else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+        }
+        dchk = st.find_dup_field(self.unique_fields, enc, id)
+        if dchk.err_status != 0 {
+          return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+        }
+        if dup = dchk.dup {
           return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
         }
         st.store[id] = enc
