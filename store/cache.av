@@ -52,7 +52,7 @@ class CacheState {
       self.entries.delete(k)
     }
     if self.entries.size >= self.max_entries {
-      // Only evict TTL-bearing entries; preserve non-expiring generation counters.
+      // First prefer evicting TTL-bearing entries; preserve non-expiring generation counters.
       for k in self.entries.keys() {
         if ent = self.entries.get(k) {
           if ent.expires_at > 0 {
@@ -60,6 +60,22 @@ class CacheState {
             break
           }
         }
+      }
+    }
+    if self.entries.size >= self.max_entries {
+      // Fallback: evict a non-fgen key before evicting generation counters.
+      for k in self.entries.keys() {
+        if !k.starts_with("alumna:fgen:") {
+          self.entries.delete(k)
+          break
+        }
+      }
+    }
+    if self.entries.size >= self.max_entries {
+      // Final fallback: evict any key so entries.size never exceeds max_entries.
+      for k in self.entries.keys() {
+        self.entries.delete(k)
+        break
       }
     }
   }
@@ -175,6 +191,7 @@ pub const class MemoryCache {
           }
         }
       }
+      st.evict_if_full(key, now)
       nxt = cur + 1
       st.entries[key] = CacheEntry { value: "${nxt}".bytes, expires_at: 0 }
       nxt

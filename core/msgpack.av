@@ -385,7 +385,11 @@ class Reader {
 
 pub fn decode_any(data: Bytes): AnyData | CodecError {
   r = Reader.new(data)
-  r.read_value(0)
+  v = r.read_value(0)?
+  if r.pos != data.size {
+    return CodecError { msg: "Malformed MessagePack: trailing bytes" }
+  }
+  v
 }
 
 pub fn decode_record(data: Bytes): Record | CodecError {

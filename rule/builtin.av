@@ -272,6 +272,12 @@ pub const class MemoryRateLimitStore {
   state: sync.Mutex(RateState)
 
   pub fn self.create_new(cleanup_every: Int = 1024, max_entries: Int = 65536): MemoryRateLimitStore {
+    if cleanup_every < 1 {
+      panic("MemoryRateLimitStore cleanup_every must be >= 1")
+    }
+    if max_entries < 1 {
+      panic("MemoryRateLimitStore max_entries must be >= 1")
+    }
     MemoryRateLimitStore.new(sync.Mutex(RateState).new(RateState.new(cleanup_every, max_entries)))
   }
 
@@ -600,6 +606,15 @@ pub const class MemorySessionStore {
   state: sync.Mutex(SessionState)
 
   pub fn self.create_new(default_ttl_sec: Int = 86400, cleanup_every: Int = 1024, max_entries: Int = 65536): MemorySessionStore {
+    if default_ttl_sec < 1 {
+      panic("MemorySessionStore default_ttl_sec must be >= 1")
+    }
+    if cleanup_every < 1 {
+      panic("MemorySessionStore cleanup_every must be >= 1")
+    }
+    if max_entries < 1 {
+      panic("MemorySessionStore max_entries must be >= 1")
+    }
     MemorySessionStore.new(default_ttl_sec, sync.Mutex(SessionState).new(SessionState.new(cleanup_every, max_entries)))
   }
 
@@ -622,6 +637,9 @@ pub const class MemorySessionStore {
   }
 
   pub fn set(id: String, payload: String, ttl_sec: Int): Void | StoreError {
+    if ttl_sec <= 0 {
+      return StoreError { msg: "ttl_sec must be > 0" }
+    }
     now = now_ms()
     self.state.with (st) {
       st.maybe_prune(now)
@@ -704,11 +722,11 @@ pub const class Session {
       if ctx.http_method == "OPTIONS" || has_provider(sess.skip_providers, ctx.provider) {
         return nil
       }
+      ctx.store.delete(sess.store_key)
+      ctx.store.delete("alumna.sid")
       hdr = ctx.headers.get("cookie") ?? ""
       sid = cookie_value(hdr, sess.cookie_name) ?? ""
       if sid.size == 0 {
-        ctx.store.delete(sess.store_key)
-        ctx.store.delete("alumna.sid")
         if sess.required {
           return ServiceError.unauthorized("Missing session")
         }
@@ -717,8 +735,6 @@ pub const class Session {
       switch (sess.store.get_fn)(sid) {
         case StoreError { return ServiceError.internal("session store error") }
         case nil {
-          ctx.store.delete(sess.store_key)
-          ctx.store.delete("alumna.sid")
           if !sess.required {
             return nil
           }
@@ -730,8 +746,6 @@ pub const class Session {
             ctx.store["alumna.sid"] = sid
             return nil
           } else _ {
-            ctx.store.delete(sess.store_key)
-            ctx.store.delete("alumna.sid")
             return ServiceError.unauthorized("Corrupt session")
           }
         }
@@ -741,6 +755,9 @@ pub const class Session {
 
   pub fn start(ctx: RuleContext, data: Record, ttl_sec: Int? = nil): String | ServiceError {
     ttl = ttl_sec ?? self.store.default_ttl_sec
+    if ttl <= 0 {
+      return ServiceError.bad_request("session ttl_sec must be > 0")
+    }
     sid = self.store.new_id()
     raw = if enc = json_codec.encode_record(data) { enc } else _ { return ServiceError.internal("session encode failed") }
     switch (self.store.set_fn)(sid, raw, ttl) {
@@ -809,6 +826,8 @@ pub const class Session {
         else { }
       }
     }
+    ctx.store.delete(self.store_key)
+    ctx.store.delete("alumna.sid")
     self.start(ctx, data, ttl_sec)
   }
 }
@@ -837,6 +856,9 @@ pub fn jwt_verify(
 ): Record | ServiceError {
   if secret.size == 0 {
     return ServiceError.internal("jwt secret must not be empty")
+  }
+  if leeway < 0 {
+    return ServiceError.internal("jwt leeway must be >= 0")
   }
   // Strictly 2 dots
   d1 = -1
@@ -882,17 +904,27 @@ pub fn jwt_verify(
   if exp_raw = claims.get("exp") {
     exp_f = switch exp_raw {
       case n: Int { n.to_f() }
-      case f: Float64 { f }
+      case f: Float64 {
+        if !f.is_finite() {
+          return ServiceError.unauthorized("Invalid token exp claim")
+        }
+        f
+      }
       else { return ServiceError.unauthorized("Invalid token exp claim") }
     }
-    if now_sec > exp_f + leeway_f {
+    if now_sec >= exp_f + leeway_f {
       return ServiceError.unauthorized("Token expired")
     }
   }
   if nbf_raw = claims.get("nbf") {
     nbf_f = switch nbf_raw {
       case n: Int { n.to_f() }
-      case f: Float64 { f }
+      case f: Float64 {
+        if !f.is_finite() {
+          return ServiceError.unauthorized("Invalid token nbf claim")
+        }
+        f
+      }
       else { return ServiceError.unauthorized("Invalid token nbf claim") }
     }
     if now_sec + leeway_f < nbf_f {
@@ -902,7 +934,12 @@ pub fn jwt_verify(
   if iat_raw = claims.get("iat") {
     iat_f = switch iat_raw {
       case n: Int { n.to_f() }
-      case f: Float64 { f }
+      case f: Float64 {
+        if !f.is_finite() {
+          return ServiceError.unauthorized("Invalid token iat claim")
+        }
+        f
+      }
       else { return ServiceError.unauthorized("Invalid token iat claim") }
     }
     if iat_f > now_sec + leeway_f {
@@ -952,6 +989,9 @@ pub fn jwt_rule(
 ): Rule {
   if secret.size == 0 {
     panic("alumna.rule.jwt_rule: JWT secret must not be empty")
+  }
+  if leeway < 0 {
+    panic("alumna.rule.jwt_rule: JWT leeway must be >= 0")
   }
   skips: Array(String) = []
   for p in skip_providers { skips.push(p) }

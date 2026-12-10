@@ -85,7 +85,9 @@ fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
     }
     case float_t {
       if f = raw.to_f() {
-        return f
+        if f.is_finite() {
+          return f
+        }
       }
       return ServiceError.bad_request("invalid float value '${raw}'")
     }

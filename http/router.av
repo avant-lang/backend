@@ -29,13 +29,56 @@ pub fn serializer_from_header(hdr: String?): SerializerKind? {
     if raw == "application/msgpack" {
       return :msgpack
     }
-    low = ascii_lower(raw)
-    if low.contains("msgpack") {
-      return :msgpack
+    best_kind: SerializerKind? = nil
+    best_q = -1.0
+    for item in raw.split(",") {
+      parts = item.split(";")
+      if parts.size == 0 {
+        continue
+      }
+      media = ascii_lower(parts[0].strip())
+      kind: SerializerKind? = if media.contains("msgpack") {
+        :msgpack
+      } else if media.contains("json") {
+        :json
+      } else {
+        nil
+      }
+      if k = kind {
+        q = 1.0
+        valid_q = true
+        for pi in 1..parts.size {
+          param = parts[pi].strip()
+          eq = -1
+          for ci in 0..param.size {
+            if param[ci] == 61 {
+              eq = ci
+              break
+            }
+          }
+          if eq > 0 {
+            pk = ascii_lower(param[..eq].strip())
+            if pk == "q" {
+              pv = param[(eq + 1)..].strip()
+              if qv = pv.to_f() {
+                if qv.is_finite() && qv >= 0.0 && qv <= 1.0 {
+                  q = qv
+                } else {
+                  valid_q = false
+                }
+              } else {
+                valid_q = false
+              }
+            }
+          }
+        }
+        if valid_q && q > 0.0 && q > best_q {
+          best_q = q
+          best_kind = k
+        }
+      }
     }
-    if low.contains("json") {
-      return :json
-    }
+    return best_kind
   }
   nil
 }
@@ -170,25 +213,23 @@ pub struct ResolvedRoute {
   pub resource_id: String?
 }
 
-// Resolves `/items` -> ("/items", nil) or `/items/42` -> ("/items", "42").
+// Resolves `/items` -> ("/items", nil), `/items/42` -> ("/items", "42"),
+// or `/api/v1/users/42` -> ("/api/v1/users", "42").
 pub fn resolve_route_path(raw_path: String, has_service: fn(String): Bool): ResolvedRoute? {
   p = normalize_path(raw_path)
   if (has_service)(p) {
     return ResolvedRoute { service_path: p, resource_id: nil }
   }
-  // Find first '/' after index 0
-  slash = -1
+  // Find last '/' after index 0
+  last_slash = -1
   for i in 1..p.size {
     if p[i] == 47 {
-      if slash >= 0 {
-        return nil // more than 2 segments
-      }
-      slash = i
+      last_slash = i
     }
   }
-  if slash > 0 && slash + 1 < p.size {
-    base = p[..slash]
-    rid = p[(slash + 1)..]
+  if last_slash > 0 && last_slash + 1 < p.size {
+    base = p[..last_slash]
+    rid = p[(last_slash + 1)..]
     if (has_service)(base) {
       return ResolvedRoute { service_path: base, resource_id: rid }
     }

@@ -88,6 +88,29 @@ fn project_sqlite(r: Record, select: Array(String)): Record {
   out
 }
 
+struct SqliteDupCheck {
+  pub dup: String? = nil
+  pub err_status: Int = 0
+  pub err_msg: String = ""
+}
+
+struct SqliteOpResult {
+  pub ok: Bool
+  pub row_id: Int = 0
+  pub data: String = ""
+  pub err_status: Int = 0
+  pub err_msg: String = ""
+  pub err_field: String = ""
+}
+
+fn sqlite_err(r: SqliteOpResult): ServiceError {
+  if r.err_field.size > 0 {
+    d: Record = [r.err_field: "already exists"]
+    return ServiceError { status: r.err_status, msg: r.err_msg, details: d }
+  }
+  ServiceError { status: r.err_status, msg: r.err_msg, details: nil }
+}
+
 pub const class SqliteAdapter {
   pub db_path: String
   pub table: String
@@ -105,30 +128,35 @@ pub const class SqliteAdapter {
   fn initialize(self.db_path, self.table, self.schema_opt, self.unique_fields, self.write_mu) {
   }
 
-  fn check_unique_db(db: sqlite.Db, candidate: Record, ignore_id: String): ServiceError? {
+  fn check_unique_db(db: sqlite.Db, candidate: Record, ignore_id: String): SqliteDupCheck {
     if self.unique_fields.size == 0 {
-      return nil
+      return SqliteDupCheck { }
     }
-    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else e { return ServiceError.internal(e.message()) }
+    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else e {
+      return SqliteDupCheck { err_status: 500, err_msg: e.message() }
+    }
     defer stmt.close()
     while true {
-      has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
+      has_row = if b = stmt.step() { b } else e {
+        return SqliteDupCheck { err_status: 500, err_msg: e.message() }
+      }
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
       if rid == ignore_id { continue }
-      existing = if r = json_codec.decode_record(stmt.col_text(1)) { r } else _ { return ServiceError.internal("failed to decode stored record") }
+      existing = if r = json_codec.decode_record(stmt.col_text(1)) { r } else _ {
+        return SqliteDupCheck { err_status: 500, err_msg: "failed to decode stored record" }
+      }
       for uf in self.unique_fields {
         if cv = dig(candidate, uf) {
           if ev = dig(existing, uf) {
             if cmp_any(cv, ev) == 0 {
-              det: Record = [uf: "already exists"]
-              return ServiceError.unprocessable("Duplicate value for '${uf}'", det)
+              return SqliteDupCheck { dup: uf }
             }
           }
         }
       }
     }
-    nil
+    SqliteDupCheck { }
   }
 
   pub fn find(ctx: RuleContext): Array(Record) | ServiceError {
@@ -191,32 +219,59 @@ pub const class SqliteAdapter {
 
   pub fn create(ctx: RuleContext): Record | ServiceError {
     raw_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
-    // Serialize writes via write_mu
-    new_id = self.write_mu.with (lock): Int {
+    // Serialize writes via write_mu and wrap read/check/insert in BEGIN IMMEDIATE ... COMMIT
+    res = self.write_mu.with (lock): SqliteOpResult {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
-      defer db.close()
-      cand = if r = json_codec.decode_record(raw_json) { r } else _ { return -400 }
-      if uerr = self.check_unique_db(db, cand, "") {
-        return if uerr.status == 422 { -422 } else { -500 }
+      db = if d = open_table_db(self.db_path, self.table) { d } else e {
+        return SqliteOpResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
-      stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else _ { return -500 }
-      defer stmt.close()
+      defer db.close()
+      switch db.exec("BEGIN IMMEDIATE") {
+        case e: sqlite.SqliteError { return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite begin: ${e.message()}" } }
+        else { }
+      }
+      cand = if r = json_codec.decode_record(raw_json) { r } else _ {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 400, err_msg: "invalid record payload" }
+      }
+      dchk = self.check_unique_db(db, cand, "")
+      if dchk.err_status != 0 {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+      }
+      stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else e {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
       _ = stmt.bind_text(1, raw_json)
-      if _ = stmt.step() { } else _ { return -500 }
-      db.last_insert_rowid()
+      if _ = stmt.step() { } else e {
+        _ = stmt.close()
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
+      _ = stmt.close()
+      rid = db.last_insert_rowid()
+      switch db.exec("COMMIT") {
+        case e: sqlite.SqliteError {
+          _ = db.exec("ROLLBACK")
+          return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite commit: ${e.message()}" }
+        }
+        else { }
+      }
+      SqliteOpResult { ok: true, row_id: rid }
     }
-    if new_id == -400 {
-      return ServiceError.bad_request("invalid record payload")
+    if !res.ok {
+      return sqlite_err(res)
     }
-    if new_id == -422 {
-      return ServiceError.unprocessable("Duplicate unique value")
-    }
-    if new_id <= 0 {
+    if res.row_id <= 0 {
       return ServiceError.internal("sqlite insert failed")
     }
     out = if r = json_codec.decode_record(raw_json) { r } else _ { return ServiceError.internal("failed to decode created record") }
-    out["id"] = "${new_id}"
+    out["id"] = "${res.row_id}"
     out
   }
 
@@ -224,35 +279,73 @@ pub const class SqliteAdapter {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     id_num = parse_canonical_id(id_str) ?? return ServiceError.not_found()
     raw_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
-    rc = self.write_mu.with (lock): Int {
+    res = self.write_mu.with (lock): SqliteOpResult {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
+      db = if d = open_table_db(self.db_path, self.table) { d } else e {
+        return SqliteOpResult { ok: false, err_status: e.status, err_msg: e.msg }
+      }
       defer db.close()
-      chk = if s = db.prepare("SELECT 1 FROM ${self.table} WHERE id = ?1") { s } else _ { return -500 }
+      switch db.exec("BEGIN IMMEDIATE") {
+        case e: sqlite.SqliteError { return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite begin: ${e.message()}" } }
+        else { }
+      }
+      chk = if s = db.prepare("SELECT 1 FROM ${self.table} WHERE id = ?1") { s } else e {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
       _ = chk.bind_int(1, id_num)
-      exists = if b = chk.step() { b } else _ {
+      exists = if b = chk.step() { b } else e {
         _ = chk.close()
-        return -500
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
       }
       _ = chk.close()
       if !exists {
-        return 0
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 404, err_msg: "Not found" }
       }
-      cand = if r = json_codec.decode_record(raw_json) { r } else _ { return -400 }
-      if uerr = self.check_unique_db(db, cand, id_str) {
-        return if uerr.status == 422 { -422 } else { -500 }
+      cand = if r = json_codec.decode_record(raw_json) { r } else _ {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 400, err_msg: "invalid record payload" }
       }
-      stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return -500 }
-      defer stmt.close()
+      dchk = self.check_unique_db(db, cand, id_str)
+      if dchk.err_status != 0 {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+      }
+      stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else e {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
       _ = stmt.bind_text(1, raw_json)
       _ = stmt.bind_int(2, id_num)
-      if _ = stmt.step() { } else _ { return -500 }
-      db.changes()
+      if _ = stmt.step() { } else e {
+        _ = stmt.close()
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
+      _ = stmt.close()
+      changed = db.changes()
+      if changed <= 0 {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 404, err_msg: "Not found" }
+      }
+      switch db.exec("COMMIT") {
+        case e: sqlite.SqliteError {
+          _ = db.exec("ROLLBACK")
+          return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite commit: ${e.message()}" }
+        }
+        else { }
+      }
+      SqliteOpResult { ok: true, row_id: changed }
     }
-    if rc == -400 { return ServiceError.bad_request("invalid record payload") }
-    if rc == -422 { return ServiceError.unprocessable("Duplicate unique value") }
-    if rc == -500 { return ServiceError.internal("sqlite update failed") }
-    if rc <= 0 { return ServiceError.not_found() }
+    if !res.ok {
+      return sqlite_err(res)
+    }
     out = if r = json_codec.decode_record(raw_json) { r } else _ { return ServiceError.internal("failed to decode updated record") }
     out["id"] = id_str
     out
@@ -262,24 +355,41 @@ pub const class SqliteAdapter {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     id_num = parse_canonical_id(id_str) ?? return ServiceError.not_found()
     delta_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
-    merged_json = self.write_mu.with (lock): String {
+    res = self.write_mu.with (lock): SqliteOpResult {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return "ERR:500" }
+      db = if d = open_table_db(self.db_path, self.table) { d } else e {
+        return SqliteOpResult { ok: false, err_status: e.status, err_msg: e.msg }
+      }
       defer db.close()
-      sel = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else _ { return "ERR:500" }
+      switch db.exec("BEGIN IMMEDIATE") {
+        case e: sqlite.SqliteError { return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite begin: ${e.message()}" } }
+        else { }
+      }
+      sel = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else e {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
       _ = sel.bind_int(1, id_num)
-      has_row = if b = sel.step() { b } else _ {
+      has_row = if b = sel.step() { b } else e {
         _ = sel.close()
-        return "ERR:500"
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
       }
       if !has_row {
         _ = sel.close()
-        return "ERR:404"
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 404, err_msg: "Not found" }
       }
       existing_raw = sel.col_text(0)
       _ = sel.close()
-      merged = if r = json_codec.decode_record(existing_raw) { r } else _ { return "ERR:500" }
-      delta = if r = json_codec.decode_record(delta_json) { r } else _ { return "ERR:400" }
+      merged = if r = json_codec.decode_record(existing_raw) { r } else _ {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: "failed to decode stored record" }
+      }
+      delta = if r = json_codec.decode_record(delta_json) { r } else _ {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 400, err_msg: "invalid patch payload" }
+      }
       if unset_v = delta.get("$unset") {
         switch unset_v {
           case uh: Hash(String, AnyData) {
@@ -294,23 +404,48 @@ pub const class SqliteAdapter {
         if k == "id" || k == "$unset" { continue }
         if v = delta.get(k) { merged[k] = v } else { merged[k] = nil }
       }
-      if uerr = self.check_unique_db(db, merged, id_str) {
-        return if uerr.status == 422 { "ERR:422" } else { "ERR:500" }
+      dchk = self.check_unique_db(db, merged, id_str)
+      if dchk.err_status != 0 {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: dchk.err_status, err_msg: dchk.err_msg }
       }
-      enc = if s = json_codec.encode_record(merged) { s } else _ { return "ERR:500" }
-      upd = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return "ERR:500" }
-      defer upd.close()
+      if dup = dchk.dup {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+      }
+      enc = if s = json_codec.encode_record(merged) { s } else _ {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite patch encode failed" }
+      }
+      upd = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else e {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
       _ = upd.bind_text(1, enc)
       _ = upd.bind_int(2, id_num)
-      if _ = upd.step() { } else _ { return "ERR:500" }
-      if db.changes() <= 0 { return "ERR:404" }
-      enc
+      if _ = upd.step() { } else e {
+        _ = upd.close()
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 500, err_msg: e.message() }
+      }
+      _ = upd.close()
+      if db.changes() <= 0 {
+        _ = db.exec("ROLLBACK")
+        return SqliteOpResult { ok: false, err_status: 404, err_msg: "Not found" }
+      }
+      switch db.exec("COMMIT") {
+        case e: sqlite.SqliteError {
+          _ = db.exec("ROLLBACK")
+          return SqliteOpResult { ok: false, err_status: 500, err_msg: "sqlite commit: ${e.message()}" }
+        }
+        else { }
+      }
+      SqliteOpResult { ok: true, data: enc }
     }
-    if merged_json == "ERR:400" { return ServiceError.bad_request("invalid patch payload") }
-    if merged_json == "ERR:404" { return ServiceError.not_found() }
-    if merged_json == "ERR:422" { return ServiceError.unprocessable("Duplicate unique value") }
-    if merged_json == "ERR:500" { return ServiceError.internal("sqlite patch failed") }
-    out = if r = json_codec.decode_record(merged_json) { r } else _ { return ServiceError.internal("failed to decode patched record") }
+    if !res.ok {
+      return sqlite_err(res)
+    }
+    out = if r = json_codec.decode_record(res.data) { r } else _ { return ServiceError.internal("failed to decode patched record") }
     out["id"] = id_str
     out
   }

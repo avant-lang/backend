@@ -2,7 +2,7 @@ import app { App, ServiceBuilder }
 import core.json_codec
 import core.msgpack
 import core.types { AnyData, Record, dig_int, dig_str, empty_record }
-import http.router { encode_record_for, encode_records_for }
+import http.router { encode_record_for, encode_records_for, resolve_route_path, serializer_from_header }
 import http.trust { TrustMode, parse_cidr, parse_ipv4, resolve_remote_ip }
 import rule.builtin
 import schema.schema { Schema }
@@ -11,6 +11,8 @@ import service.context { HeadersView, ParamsView, RuleContext }
 import service.error { ServiceError }
 import service.query { Query }
 import service.sqlite_adapter { SqliteAdapter }
+import std.base64
+import std.crypto
 import std.fs
 import std.http
 import std.sqlite
@@ -725,6 +727,259 @@ pub fn main {
     t.check(resolve_remote_ip("203.0.113.9", h_signed, :all, []) == "203.0.113.9", "resolve_remote_ip rejects signed IPv4 in X-Forwarded-For")
     h_octal = HeadersView.new(["x-forwarded-for": "01.2.3.4"])
     t.check(resolve_remote_ip("203.0.113.9", h_octal, :all, []) == "203.0.113.9", "resolve_remote_ip rejects leading-zero IPv4 in X-Forwarded-For")
+    nil
+  })
+
+  // 23. MemoryCache.incr and CacheState.evict_if_full enforce max_entries for non-expiring keys
+  t.test("MemoryCache.incr and non-expiring fallback enforce max_entries", () {
+    c1 = MemoryCache.create_new(cleanup_every: 100, max_entries: 2)
+    _ = c1.incr("k1")
+    _ = c1.incr("k2")
+    _ = c1.incr("k3")
+    present1 = 0
+    for k in ["k1", "k2", "k3"] {
+      switch c1.get(k) {
+        case Bytes { present1 += 1 }
+        else { }
+      }
+    }
+    t.check(present1 <= 2, "MemoryCache.incr keeps entry count <= max_entries")
+
+    // Prefer evicting non-fgen non-expiring key before alumna:fgen:* key
+    c2 = MemoryCache.create_new(cleanup_every: 100, max_entries: 2)
+    _ = c2.incr("alumna:fgen:/items")
+    _ = c2.set("plain_no_ttl", "v1".bytes, nil)
+    _ = c2.set("plain_no_ttl_2", "v2".bytes, nil)
+    fgen_kept = switch c2.get("alumna:fgen:/items") {
+      case bs: Bytes { bs.size > 0 }
+      else { false }
+    }
+    plain_count = 0
+    for k in ["plain_no_ttl", "plain_no_ttl_2"] {
+      switch c2.get(k) {
+        case Bytes { plain_count += 1 }
+        else { }
+      }
+    }
+    t.check(fgen_kept && plain_count == 1, "MemoryCache evicts non-fgen non-expiring key before fgen counter")
+
+    // All fgen keys still stay bounded by max_entries
+    c3 = MemoryCache.create_new(cleanup_every: 100, max_entries: 2)
+    _ = c3.incr("alumna:fgen:/a")
+    _ = c3.incr("alumna:fgen:/b")
+    _ = c3.incr("alumna:fgen:/c")
+    present3 = 0
+    for k in ["alumna:fgen:/a", "alumna:fgen:/b", "alumna:fgen:/c"] {
+      switch c3.get(k) {
+        case Bytes { present3 += 1 }
+        else { }
+      }
+    }
+    t.check(present3 <= 2, "MemoryCache evicts fgen key when all entries are fgen keys")
+    nil
+  })
+
+  // 24. Bounded store parameter validation and Session TTL validation
+  t.test("Bounded store constructors and Session TTL validation", () {
+    h_rl1 = spawn {
+      _ = builtin.MemoryRateLimitStore.create_new(cleanup_every: 0, max_entries: 10)
+      0
+    }
+    t.check(if _ = h_rl1.join() { false } else e { e.what.contains("cleanup_every") }, "MemoryRateLimitStore rejects cleanup_every < 1")
+
+    h_rl2 = spawn {
+      _ = builtin.MemoryRateLimitStore.create_new(cleanup_every: 10, max_entries: 0)
+      0
+    }
+    t.check(if _ = h_rl2.join() { false } else e { e.what.contains("max_entries") }, "MemoryRateLimitStore rejects max_entries < 1")
+
+    h_s1 = spawn {
+      _ = builtin.MemorySessionStore.create_new(default_ttl_sec: 0)
+      0
+    }
+    t.check(if _ = h_s1.join() { false } else e { e.what.contains("default_ttl_sec") }, "MemorySessionStore rejects default_ttl_sec < 1")
+
+    h_s2 = spawn {
+      _ = builtin.MemorySessionStore.create_new(default_ttl_sec: 60, cleanup_every: 0)
+      0
+    }
+    t.check(if _ = h_s2.join() { false } else e { e.what.contains("cleanup_every") }, "MemorySessionStore rejects cleanup_every < 1")
+
+    h_s3 = spawn {
+      _ = builtin.MemorySessionStore.create_new(default_ttl_sec: 60, cleanup_every: 10, max_entries: 0)
+      0
+    }
+    t.check(if _ = h_s3.join() { false } else e { e.what.contains("max_entries") }, "MemorySessionStore rejects max_entries < 1")
+
+    ss = builtin.MemorySessionStore.create_new()
+    t.check(
+      switch ss.set("sid1", "{}", 0) {
+        case e: StoreError { e.message().contains("ttl_sec") }
+        else { false }
+      },
+      "MemorySessionStore.set rejects ttl_sec == 0"
+    )
+    t.check(
+      switch ss.set("sid2", "{}", -5) {
+        case e: StoreError { e.message().contains("ttl_sec") }
+        else { false }
+      },
+      "MemorySessionStore.set rejects negative ttl_sec"
+    )
+
+    sess = builtin.Session.create_new(store: ss.to_port())
+    ctx = RuleContext.new("/auth", :create, provider: "http")
+    t.check(if _ = sess.start(ctx, ["uid": "1"], ttl_sec: 0) { false } else e { e.status == 400 }, "Session.start rejects ttl_sec == 0 with 400")
+    t.check(if _ = sess.start(ctx, ["uid": "1"], ttl_sec: -10) { false } else e { e.status == 400 }, "Session.start rejects negative ttl_sec with 400")
+    nil
+  })
+
+  // 25. Session.rule clears stale store on StoreError and Session.rotate clears stale store on start failure
+  t.test("Session.rule and Session.rotate clear stale ctx.store on errors", () {
+    fail_port = builtin.SessionStorePort.new(
+      60,
+      (_id: String): String? | StoreError { StoreError { msg: "backend down" } },
+      (_id: String, _p: String, _ttl: Int): Void | StoreError { StoreError { msg: "write down" } },
+      (_id: String): Void | StoreError { return }
+    )
+    sess = builtin.Session.create_new(store: fail_port)
+    ctx_rule = RuleContext.new("/me", :get, provider: "http", headers: HeadersView.new(["cookie": "alumna.sid=old_sid"]))
+    ctx_rule.store["session"] = ["uid": "stale"]
+    ctx_rule.store["alumna.sid"] = "old_sid"
+    rerr = (sess.rule())(ctx_rule)
+    t.check(if e = rerr { e.status == 500 } else { false }, "Session.rule returns 500 on StoreError")
+    t.check(!ctx_rule.store.has("session") && !ctx_rule.store.has("alumna.sid"), "Session.rule clears stale session and alumna.sid on StoreError")
+
+    ctx_rot = RuleContext.new("/me", :create, provider: "http", headers: HeadersView.new(["cookie": "alumna.sid=old_sid"]))
+    ctx_rot.store["session"] = ["uid": "stale"]
+    ctx_rot.store["alumna.sid"] = "old_sid"
+    rot_res = sess.rotate(ctx_rot, ["uid": "new"])
+    t.check(if _ = rot_res { false } else e { e.status == 500 }, "Session.rotate returns 500 when start fails")
+    t.check(!ctx_rot.store.has("session") && !ctx_rot.store.has("alumna.sid"), "Session.rotate clears stale session and alumna.sid before start fails")
+    nil
+  })
+
+  // 26. JWT leeway validation, non-finite numeric claims, and RFC 7519 exp boundary
+  t.test("jwt_verify and jwt_rule reject negative leeway, non-finite claims, and exp == now", () {
+    secret = "hardening-jwt-secret"
+    tok_valid = if s = builtin.jwt_encode(["sub": "u1", "exp": time.now().sec + 60], secret) { s } else _ { "" }
+    t.check(if _ = builtin.jwt_verify(tok_valid, secret, leeway: -1) { false } else e { e.status == 500 }, "jwt_verify rejects negative leeway")
+
+    h_jwt = spawn {
+      _ = builtin.jwt_rule(secret, leeway: -1)
+      0
+    }
+    t.check(if _ = h_jwt.join() { false } else e { e.what.contains("leeway") }, "jwt_rule panics on negative leeway")
+
+    // Craft HS256 JWTs with raw JSON payloads containing overflowing floats (Inf / -Inf)
+    hdr_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    for (claim_name, raw_payload) in [("exp", "{\"exp\":1e309}"), ("nbf", "{\"nbf\":-1e309}"), ("iat", "{\"iat\":-1e309}")] {
+      pb64 = raw_payload.bytes.to_base64_url()
+      signing_input = "${hdr_b64}.${pb64}"
+      sig = crypto.hmac_sha256(secret.bytes, signing_input.bytes).to_base64_url()
+      tok = "${signing_input}.${sig}"
+      t.check(if _ = builtin.jwt_verify(tok, secret) { false } else e { e.status == 401 }, "jwt_verify rejects non-finite ${claim_name}")
+    }
+
+    // RFC 7519 §4.1.4: exp == now must be rejected (not strictly after now)
+    now_s = time.now().sec
+    tok_exp_now = if s = builtin.jwt_encode(["sub": "u1", "exp": now_s], secret) { s } else _ { "" }
+    t.check(if _ = builtin.jwt_verify(tok_exp_now, secret, leeway: 0) { false } else e { e.status == 401 }, "jwt_verify rejects token with exp == now")
+    nil
+  })
+
+  // 27. Query coerce_scalar rejects non-finite floats
+  t.test("Query coerce_scalar rejects NaN and Inf for :float_t", () {
+    sc = Schema.builder().float("score").build()
+    for bad in ["NaN", "Inf", "-Inf", "Infinity", "-Infinity"] {
+      q = Query.parse([("score", bad)])
+      t.check(if _ = q.typed_filters(sc) { false } else e { e.status == 400 }, "Query :float_t rejects ${bad}")
+    }
+    q_ok = Query.parse([("score", "3.14")])
+    t.check(if _ = q_ok.typed_filters(sc) { true } else _ { false }, "Query :float_t accepts finite float 3.14")
+    nil
+  })
+
+  // 28. Router multi-segment paths and Accept q-value content negotiation
+  t.test("resolve_route_path supports multi-segment paths and serializer_from_header respects q-values", () {
+    has_svc = (p: String): Bool { p == "/api/v1/users" || p == "/items" }
+    r_base = resolve_route_path("/api/v1/users", has_svc)
+    t.check(if rr = r_base { rr.service_path == "/api/v1/users" && rr.resource_id.is_nil() } else { false }, "resolve_route_path matches multi-segment base path")
+
+    r_id = resolve_route_path("/api/v1/users/42", has_svc)
+    t.check(if rr = r_id { rr.service_path == "/api/v1/users" && (rr.resource_id ?? "") == "42" } else { false }, "resolve_route_path extracts id from multi-segment path")
+
+    r_extra = resolve_route_path("/api/v1/users/42/extra", has_svc)
+    t.check(r_extra.is_nil(), "resolve_route_path rejects extra trailing segment")
+
+    t.check(if k = serializer_from_header("application/json, application/msgpack;q=0") { k == :json } else { false }, "Accept with msgpack;q=0 selects json")
+    t.check(if k = serializer_from_header("application/json;q=0.5, application/msgpack;q=0.9") { k == :msgpack } else { false }, "Accept higher q-value selects msgpack")
+    t.check(if k = serializer_from_header("application/json;q=0.8, application/msgpack;q=0.8") { k == :json } else { false }, "Accept equal q-value tie-breaks to first (json)")
+    t.check(if k = serializer_from_header("application/msgpack;q=0.8, application/json;q=0.8") { k == :msgpack } else { false }, "Accept equal q-value tie-breaks to first (msgpack)")
+    t.check(serializer_from_header("application/msgpack;q=0").is_nil(), "Accept with only q=0 returns nil")
+    nil
+  })
+
+  // 29. MessagePack rejects trailing bytes
+  t.test("msgpack decode_any and decode_record reject trailing bytes", () {
+    valid_map = msgpack.encode_record(["a": 1])
+    buf = Buf.new()
+    buf.push_bytes(valid_map)
+    buf.push_byte(0) // trailing fixint 0
+    with_trailing = buf.to_bytes()
+    t.check(
+      switch msgpack.decode_any(with_trailing) {
+        case e: CodecError { e.message().contains("trailing") }
+        else { false }
+      },
+      "msgpack.decode_any rejects trailing bytes"
+    )
+    t.check(if _ = msgpack.decode_record(with_trailing) { false } else e { e.message().contains("trailing") }, "msgpack.decode_record rejects trailing bytes")
+    nil
+  })
+
+  // 30. SqliteAdapter preserves unique-field 422 details and rolls back failed transactions cleanly
+  t.test("SqliteAdapter preserves 422 unique details and rolls back transactions on error", () {
+    db_path = "/tmp/alumna_test_sqlite_tx_details.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    sc = Schema.builder().str("email", unique: true).str("name").build()
+    ad = if a = SqliteAdapter.create_new(db_path, "users", sc) { a } else _ { panic("sqlite init failed") }
+
+    r1 = ad.create(build_ctx("/users", :create, data: ["email": "a@example.com", "name": "Alice"]))
+    id1 = if rec = r1 { dig_str(rec, "id") ?? "" } else _ { "" }
+    t.check(id1.size > 0, "SqliteAdapter created first user")
+
+    r2 = ad.create(build_ctx("/users", :create, data: ["email": "b@example.com", "name": "Bob"]))
+    id2 = if rec = r2 { dig_str(rec, "id") ?? "" } else _ { "" }
+    t.check(id2.size > 0, "SqliteAdapter created second user")
+
+    // Duplicate create -> 422 with details["email"] == "already exists"
+    dup_create = ad.create(build_ctx("/users", :create, data: ["email": "a@example.com", "name": "Dup"]))
+    t.check(if _ = dup_create { false } else e {
+      e.status == 422 && (if d = e.details { (dig_str(d, "email") ?? "") == "already exists" } else { false })
+    }, "SqliteAdapter.create 422 preserves unique field details")
+
+    // Duplicate update -> 422 with details["email"] == "already exists"
+    dup_update = ad.update(build_ctx("/users", :update, id: id2, data: ["email": "a@example.com", "name": "Bob2"]))
+    t.check(if _ = dup_update { false } else e {
+      e.status == 422 && (if d = e.details { (dig_str(d, "email") ?? "") == "already exists" } else { false })
+    }, "SqliteAdapter.update 422 preserves unique field details")
+
+    // Duplicate patch -> 422 with details["email"] == "already exists"
+    dup_patch = ad.patch(build_ctx("/users", :patch, id: id2, data: ["email": "a@example.com"]))
+    t.check(if _ = dup_patch { false } else e {
+      e.status == 422 && (if d = e.details { (dig_str(d, "email") ?? "") == "already exists" } else { false })
+    }, "SqliteAdapter.patch 422 preserves unique field details")
+
+    // Verify subsequent write succeeds cleanly after rollbacks
+    ok_patch = ad.patch(build_ctx("/users", :patch, id: id2, data: ["name": "Bobby"]))
+    t.check(if rec = ok_patch { (dig_str(rec, "name") ?? "") == "Bobby" } else _ { false }, "SqliteAdapter write succeeds cleanly after rolled-back 422s")
+
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
     nil
   })
 
