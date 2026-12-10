@@ -45,38 +45,11 @@ fn open_table_db(db_path: String, table: String): sqlite.Db | ServiceError {
   db
 }
 
-fn sqlite_cond_matches(rec: Record, field: String, cond: TypedCondition): Bool {
-  actual: AnyData = if v = dig(rec, field) { v } else { nil }
-  switch cond.op {
-    case eq { cmp_any(actual, cond.val) == 0 }
-    case ne { cmp_any(actual, cond.val) != 0 }
-    case gt { cmp_any(actual, cond.val) > 0 }
-    case gte { cmp_any(actual, cond.val) >= 0 }
-    case lt { cmp_any(actual, cond.val) < 0 }
-    case lte { cmp_any(actual, cond.val) <= 0 }
-    case in_op {
-      switch cond.val {
-        case arr: Array(AnyData) {
-          for item in arr {
-            if cmp_any(actual, item) == 0 { return true }
-          }
-          false
-        }
-        else { false }
-      }
-    }
-    case nin {
-      switch cond.val {
-        case arr: Array(AnyData) {
-          for item in arr {
-            if cmp_any(actual, item) == 0 { return false }
-          }
-          true
-        }
-        else { true }
-      }
-    }
-  }
+fn parse_canonical_id(id_str: String): Int? {
+  if id_str.size == 0 { return nil }
+  id_num = id_str.to_i() ?? return nil
+  if "${id_num}" != id_str { return nil }
+  id_num
 }
 
 fn sort_sqlite_records(rs: Array(Record), keys: Array(SortKey)) {
@@ -136,10 +109,10 @@ pub const class SqliteAdapter {
     if self.unique_fields.size == 0 {
       return nil
     }
-    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else _ { return nil }
+    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else e { return ServiceError.internal(e.message()) }
     defer stmt.close()
     while true {
-      has_row = if b = stmt.step() { b } else _ { false }
+      has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
       if rid == ignore_id { continue }
@@ -168,7 +141,7 @@ pub const class SqliteAdapter {
     defer stmt.close()
     matched: Array(Record) = []
     while true {
-      has_row = if b = stmt.step() { b } else _ { false }
+      has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
       if rec = json_codec.decode_record(stmt.col_text(1)) {
@@ -176,7 +149,7 @@ pub const class SqliteAdapter {
         ok = true
         for field in filters.keys() {
           for cond in filters.get(field) ?? [] {
-            if !sqlite_cond_matches(rec, field, cond) {
+            if !matches_condition(rec, field, cond) {
               ok = false
               break
             }
@@ -202,13 +175,13 @@ pub const class SqliteAdapter {
 
   pub fn get(ctx: RuleContext): Record? | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    id_num = id_str.to_i() ?? return nil
+    id_num = parse_canonical_id(id_str) ?? return nil
     db = open_table_db(self.db_path, self.table)?
     defer db.close()
     stmt = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else e { return ServiceError.internal(e.message()) }
     defer stmt.close()
     _ = stmt.bind_int(1, id_num)
-    has_row = if b = stmt.step() { b } else _ { false }
+    has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
     if !has_row { return nil }
     if rec = json_codec.decode_record(stmt.col_text(0)) {
       rec["id"] = id_str
@@ -223,17 +196,17 @@ pub const class SqliteAdapter {
     // Serialize writes via write_mu
     new_id = self.write_mu.with (lock): Int {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
       defer db.close()
       if cand = json_codec.decode_record(raw_json) {
-        if _ = self.check_unique_db(db, cand, "") {
-          return -422
+        if uerr = self.check_unique_db(db, cand, "") {
+          return if uerr.status == 422 { -422 } else { -500 }
         }
       } else _ { }
-      stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else _ { return -1 }
+      stmt = if s = db.prepare("INSERT INTO ${self.table} (doc) VALUES (?1)") { s } else _ { return -500 }
       defer stmt.close()
       _ = stmt.bind_text(1, raw_json)
-      _ = stmt.step()
+      if _ = stmt.step() { } else _ { return -500 }
       db.last_insert_rowid()
     }
     if new_id == -422 {
@@ -249,25 +222,26 @@ pub const class SqliteAdapter {
 
   pub fn update(ctx: RuleContext): Record | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    id_num = parse_canonical_id(id_str) ?? return ServiceError.not_found()
     raw_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
     rc = self.write_mu.with (lock): Int {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
       defer db.close()
       if cand = json_codec.decode_record(raw_json) {
-        if _ = self.check_unique_db(db, cand, id_str) {
-          return -422
+        if uerr = self.check_unique_db(db, cand, id_str) {
+          return if uerr.status == 422 { -422 } else { -500 }
         }
       } else _ { }
-      stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return -1 }
+      stmt = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return -500 }
       defer stmt.close()
       _ = stmt.bind_text(1, raw_json)
       _ = stmt.bind_int(2, id_num)
-      _ = stmt.step()
+      if _ = stmt.step() { } else _ { return -500 }
       db.changes()
     }
     if rc == -422 { return ServiceError.unprocessable("Duplicate unique value") }
+    if rc == -500 { return ServiceError.internal("sqlite update failed") }
     if rc <= 0 { return ServiceError.not_found() }
     out = if r = json_codec.decode_record(raw_json) { r } else _ { empty_record() }
     out["id"] = id_str
@@ -276,7 +250,7 @@ pub const class SqliteAdapter {
 
   pub fn patch(ctx: RuleContext): Record | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    id_num = parse_canonical_id(id_str) ?? return ServiceError.not_found()
     delta_json = if s = json_codec.encode_record(ctx.data) { s } else e { return ServiceError.bad_request(e.message()) }
     merged_json = self.write_mu.with (lock): String {
       _ = lock
@@ -284,7 +258,10 @@ pub const class SqliteAdapter {
       defer db.close()
       sel = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else _ { return "ERR:500" }
       _ = sel.bind_int(1, id_num)
-      has_row = if b = sel.step() { b } else _ { false }
+      has_row = if b = sel.step() { b } else _ {
+        _ = sel.close()
+        return "ERR:500"
+      }
       if !has_row {
         _ = sel.close()
         return "ERR:404"
@@ -307,15 +284,16 @@ pub const class SqliteAdapter {
         if k == "id" || k == "$unset" { continue }
         if v = delta.get(k) { merged[k] = v } else { merged[k] = nil }
       }
-      if _ = self.check_unique_db(db, merged, id_str) {
-        return "ERR:422"
+      if uerr = self.check_unique_db(db, merged, id_str) {
+        return if uerr.status == 422 { "ERR:422" } else { "ERR:500" }
       }
       enc = if s = json_codec.encode_record(merged) { s } else _ { "{}" }
       upd = if s = db.prepare("UPDATE ${self.table} SET doc = ?1 WHERE id = ?2") { s } else _ { return "ERR:500" }
       defer upd.close()
       _ = upd.bind_text(1, enc)
       _ = upd.bind_int(2, id_num)
-      _ = upd.step()
+      if _ = upd.step() { } else _ { return "ERR:500" }
+      if db.changes() <= 0 { return "ERR:404" }
       enc
     }
     if merged_json == "ERR:404" { return ServiceError.not_found() }
@@ -328,17 +306,18 @@ pub const class SqliteAdapter {
 
   pub fn remove(ctx: RuleContext): Void | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    id_num = id_str.to_i() ?? return ServiceError.not_found()
+    id_num = parse_canonical_id(id_str) ?? return ServiceError.not_found()
     rc = self.write_mu.with (lock): Int {
       _ = lock
-      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -1 }
+      db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
       defer db.close()
-      stmt = if s = db.prepare("DELETE FROM ${self.table} WHERE id = ?1") { s } else _ { return -1 }
+      stmt = if s = db.prepare("DELETE FROM ${self.table} WHERE id = ?1") { s } else _ { return -500 }
       defer stmt.close()
       _ = stmt.bind_int(1, id_num)
-      _ = stmt.step()
+      if _ = stmt.step() { } else _ { return -500 }
       db.changes()
     }
+    if rc == -500 { return ServiceError.internal("sqlite delete failed") }
     if rc <= 0 { return ServiceError.not_found() }
     return
   }

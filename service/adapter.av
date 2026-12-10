@@ -85,13 +85,13 @@ fn type_weight(v: AnyData): Int {
   switch v {
     case nil { 0 }
     case Bool { 1 }
-    case Int { 1 }
-    case Float64 { 1 }
-    case String { 2 }
-    case time.Time { 2 }
-    case Array(AnyData) { 2 }
-    case Hash(String, AnyData) { 2 }
-    case Bytes { 3 }
+    case Int { 2 }
+    case Float64 { 2 }
+    case String { 3 }
+    case time.Time { 4 }
+    case Bytes { 5 }
+    case Array(AnyData) { 6 }
+    case Hash(String, AnyData) { 7 }
   }
 }
 
@@ -99,10 +99,6 @@ fn num_as_f64(v: AnyData): Float64? {
   switch v {
     case n: Int { return n.to_f() }
     case f: Float64 { return f }
-    case b: Bool {
-      if b { return 1.0 }
-      return 0.0
-    }
     else { return nil }
   }
 }
@@ -117,6 +113,31 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
     return 0
   }
   if wa == 1 {
+    ba = switch a {
+      case x: Bool { x }
+      else { false }
+    }
+    bb = switch b {
+      case x: Bool { x }
+      else { false }
+    }
+    if ba == bb { return 0 }
+    return if ba { 1 } else { -1 }
+  }
+  if wa == 2 {
+    switch a {
+      case ia: Int {
+        switch b {
+          case ib: Int {
+            if ia < ib { return -1 }
+            if ia > ib { return 1 }
+            return 0
+          }
+          else { }
+        }
+      }
+      else { }
+    }
     fa = num_as_f64(a) ?? 0.0
     fb = num_as_f64(b) ?? 0.0
     if fa < fb { return -1 }
@@ -131,7 +152,7 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
           if sa > sb { return 1 }
           return 0
         }
-        else { return 0 }
+        else { return -1 }
       }
     }
     case ta: time.Time {
@@ -141,7 +162,7 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
           if ta.nsec != tb.nsec { return if ta.nsec < tb.nsec { -1 } else { 1 } }
           return 0
         }
-        else { return 0 }
+        else { return -1 }
       }
     }
     case ba: Bytes {
@@ -157,7 +178,45 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
           if ba.size > bb.size { return 1 }
           return 0
         }
-        else { return 0 }
+        else { return -1 }
+      }
+    }
+    case aa: Array(AnyData) {
+      switch b {
+        case ab: Array(AnyData) {
+          lim = if aa.size < ab.size { aa.size } else { ab.size }
+          for i in 0..lim {
+            c = cmp_any(aa[i], ab[i])
+            if c != 0 { return c }
+          }
+          if aa.size < ab.size { return -1 }
+          if aa.size > ab.size { return 1 }
+          return 0
+        }
+        else { return -1 }
+      }
+    }
+    case ha: Hash(String, AnyData) {
+      switch b {
+        case hb: Hash(String, AnyData) {
+          ka = ha.keys()
+          kb = hb.keys()
+          ka.sort()
+          kb.sort()
+          lim = if ka.size < kb.size { ka.size } else { kb.size }
+          for i in 0..lim {
+            if ka[i] < kb[i] { return -1 }
+            if ka[i] > kb[i] { return 1 }
+            va: AnyData = if v = ha.get(ka[i]) { v } else { nil }
+            vb: AnyData = if v = hb.get(kb[i]) { v } else { nil }
+            c = cmp_any(va, vb)
+            if c != 0 { return c }
+          }
+          if ka.size < kb.size { return -1 }
+          if ka.size > kb.size { return 1 }
+          return 0
+        }
+        else { return -1 }
       }
     }
     else { return 0 }
@@ -201,7 +260,7 @@ fn scalar_matches(actual: AnyData, cond: TypedCondition): Bool {
   }
 }
 
-fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool {
+pub fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool {
   actual: AnyData = if v = dig(rec, field) { v } else { nil }
   switch actual {
     case arr: Array(AnyData) {

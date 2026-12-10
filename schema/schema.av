@@ -292,7 +292,8 @@ pub const class Schema {
         }
         case h: Hash(String, AnyData) {
           if sub = f.sub_schema {
-            sub.validate_into(h, method, fpath, false, errs)
+            sub_method = if method == :patch { ServiceMethod.create } else { method }
+            sub.validate_into(h, sub_method, fpath, false, errs)
           }
         }
         case arr: Array(AnyData) {
