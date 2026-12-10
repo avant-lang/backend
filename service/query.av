@@ -192,6 +192,8 @@ pub class Query {
     if _ = self.limit { } else {
       if dl = default_limit {
         self.limit = dl
+      } else if ml = max_limit {
+        self.limit = ml
       }
     }
     if cur = self.limit {

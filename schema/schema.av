@@ -231,19 +231,23 @@ pub const class Schema {
     for f in self.fields {
       fpath = join_path(prefix, f.name)
 
-      // 1. Default injection on :create
+      // 1. Read-only rejection on write methods (before default injection)
+      if f.read_only && method.is_write() {
+        if data.has(f.name) {
+          errs.push(FieldError { field: fpath, msg: "is read-only" })
+        } else if method == :create {
+          if dfn = f.default_fn {
+            data[f.name] = clone_any((dfn)())
+          }
+        }
+        continue
+      }
+
+      // 2. Default injection on :create
       if method == :create && !data.has(f.name) {
         if dfn = f.default_fn {
           data[f.name] = clone_any((dfn)())
         }
-      }
-
-      // 2. Read-only rejection on write methods
-      if f.read_only && method.is_write() {
-        if data.has(f.name) {
-          errs.push(FieldError { field: fpath, msg: "is read-only" })
-        }
-        continue
       }
 
       // 3. Presence check

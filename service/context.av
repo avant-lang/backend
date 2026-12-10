@@ -188,6 +188,7 @@ pub class HeadersView {
 pub class ParamsView {
   base: Array((String, String))
   overlay: Hash(String, String)? = nil
+  pub version: Int = 0
 
   pub fn initialize(self.base) {
   }
@@ -228,6 +229,7 @@ pub class ParamsView {
       m[name] = value
       self.overlay = m
     }
+    self.version += 1
   }
 
   pub fn entries: Array((String, String)) {
@@ -297,6 +299,7 @@ pub class RuleContext {
   pub default_query_limit: Int? = nil
   pub max_query_limit: Int? = nil
   cached_query: Query? = nil
+  cached_query_ver: Int = -1
   dispatcher: CallHandler? = nil
 
   pub fn initialize(
@@ -329,12 +332,15 @@ pub class RuleContext {
   }
 
   pub fn query: Query {
-    if q = self.cached_query {
-      return q
+    if self.cached_query_ver == self.params.version {
+      if q = self.cached_query {
+        return q
+      }
     }
     q = Query.parse(self.params.entries())
     q.apply_limit_caps(self.default_query_limit, self.max_query_limit)
     self.cached_query = q
+    self.cached_query_ver = self.params.version
     q
   }
 
