@@ -103,10 +103,44 @@ fn num_as_f64(v: AnyData): Float64? {
   }
 }
 
+fn cmp_times(ta: time.Time, tb: time.Time): Int {
+  if ta.sec != tb.sec { return if ta.sec < tb.sec { -1 } else { 1 } }
+  if ta.nsec != tb.nsec { return if ta.nsec < tb.nsec { -1 } else { 1 } }
+  0
+}
+
 pub fn cmp_any(a: AnyData, b: AnyData): Int {
   wa = type_weight(a)
   wb = type_weight(b)
   if wa != wb {
+    // Stored records serialize :time_t fields as ISO-8601 strings while
+    // typed query filters coerce them to time.Time; parse valid ISO-8601
+    // strings so time filters work across both MemoryAdapter and SqliteAdapter.
+    if wa == 3 && wb == 4 {
+      switch a {
+        case sa: String {
+          if ta = time.Time.parse_iso(sa) {
+            switch b {
+              case tb: time.Time { return cmp_times(ta, tb) }
+              else { }
+            }
+          }
+        }
+        else { }
+      }
+    } else if wa == 4 && wb == 3 {
+      switch b {
+        case sb: String {
+          if tb = time.Time.parse_iso(sb) {
+            switch a {
+              case ta: time.Time { return cmp_times(ta, tb) }
+              else { }
+            }
+          }
+        }
+        else { }
+      }
+    }
     return if wa < wb { -1 } else { 1 }
   }
   if wa == 0 {

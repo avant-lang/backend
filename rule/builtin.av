@@ -358,12 +358,16 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
           }
         }
       } else if ctx.method == :find {
+        q = ctx.query()
+        if err = q.parse_error {
+          return err
+        }
         gen = switch read_fgen(port, ctx.path) {
           case StoreError { return ServiceError.internal("cache store error") }
           case g: Int { g }
         }
         ctx.store["alumna.cache.fgen"] = gen
-        fk = cache_find_key(gen, ctx.path, ctx.query().fingerprint())
+        fk = cache_find_key(gen, ctx.path, q.fingerprint())
         switch port.get(fk) {
           case StoreError { return ServiceError.internal("cache store error") }
           case bs: Bytes {

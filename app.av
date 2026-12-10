@@ -339,6 +339,11 @@ pub const class App {
                 switch v {
                   case s: String { p_hash[k] = s }
                   case n: Int { p_hash[k] = "${n}" }
+                  case f: Float64 {
+                    if f.is_finite() {
+                      p_hash[k] = "${f}"
+                    }
+                  }
                   case b: Bool { p_hash[k] = if b { "true" } else { "false" } }
                   else { }
                 }
