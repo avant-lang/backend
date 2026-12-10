@@ -245,6 +245,9 @@ pub const class MemoryRateLimitStore {
   }
 
   pub fn hit(key: String, window_sec: Int): RateHit | StoreError {
+    if window_sec <= 0 {
+      return StoreError { msg: "window_sec must be > 0" }
+    }
     now = now_ms()
     wall_reset = time.now().sec + window_sec
     win_ms = window_sec * 1000
@@ -276,6 +279,9 @@ pub fn rate_limit(
   store: RateLimitStorePort = MemoryRateLimitStore.create_new().to_port(),
   key_fn: fn(RuleContext): String = (ctx: RuleContext): String { ctx.remote_ip }
 ): Rule {
+  if window_sec <= 0 {
+    panic("Alumna rate_limit window_sec must be > 0")
+  }
   (ctx: RuleContext): ServiceError? {
     if ctx.http_method == "OPTIONS" {
       return nil
