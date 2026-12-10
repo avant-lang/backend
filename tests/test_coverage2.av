@@ -37,22 +37,22 @@ pub fn main {
   _ = rs.on_error_on(noop, scopes)
 
   my_app = App.builder()
-  .use_memory("/docs", setup: (sb: ServiceBuilder) {
-    sb.before_on(noop, scopes)
-    sb.after_on(noop, scopes)
-    sb.after_commit(noop, on: :create)
-    sb.after_commit_on(noop, scopes)
-    sb.on_error((ctx: RuleContext): ServiceError? {
-      ServiceError.unprocessable("transformed")
-    }, on: :create)
-    sb.after((ctx: RuleContext): ServiceError? {
-      if (dig_str(ctx.data, "fail_after") ?? "") == "1" {
-        return ServiceError.bad_request("after boom")
-      }
-      nil
-    }, on: :create)
-  })
-  .build()
+    .use_memory("/docs", setup: (sb: ServiceBuilder) {
+      sb.before_on(noop, scopes)
+      sb.after_on(noop, scopes)
+      sb.after_commit(noop, on: :create)
+      sb.after_commit_on(noop, scopes)
+      sb.on_error((ctx: RuleContext): ServiceError? {
+        ServiceError.unprocessable("transformed")
+      }, on: :create)
+      sb.after((ctx: RuleContext): ServiceError? {
+        if (dig_str(ctx.data, "fail_after") ?? "") == "1" {
+          return ServiceError.bad_request("after boom")
+        }
+        nil
+      }, on: :create)
+    })
+    .build()
 
   c = AppClient.new(my_app)
   d_fa: Record = ["fail_after": "1"]
@@ -124,11 +124,20 @@ pub fn main {
   // Logger rule sanitizes CR/LF and quotes to prevent log forging
   logged = sync.Mutex(Array(String)).new([])
   log_rule = builtin.logger((line: String) { logged.with (xs) { xs.push(line) } })
-  log_ctx = RuleContext.new("/items", :get, id: "1\"\r\n127.0.0.1 \"POST /admin\" 200", http_method: "GET", remote_ip: "10.0.0.1")
+  log_ctx = RuleContext.new("/items", :get, id: "1\"\r\n127.0.0.1 \"POST /admin\" 200", http_method: "GET\"", remote_ip: "10.0.0.1\"")
   log_ctx.phase = :after
   _ = (log_rule)(log_ctx)
-  log_ok = logged.with (xs) { xs.size == 1 && !xs[0].contains("\n") && !xs[0].contains("\r") }
-  t.check(log_ok, "logger sanitizes CR/LF from resource id")
+  log_ok = logged.with (xs): Bool {
+    if xs.size != 1 { return false }
+    line = xs[0]
+    if line.contains("\n") || line.contains("\r") { return false }
+    quote_count = 0
+    for i in 0..line.size {
+      if line[i] == 34 { quote_count += 1 }
+    }
+    quote_count == 2 && !line.contains("1\"") && !line.contains("\"POST")
+  }
+  t.check(log_ok, "logger sanitizes CR/LF and quotes from log fields")
 
   t.finish()
 }

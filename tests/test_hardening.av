@@ -1,0 +1,598 @@
+import app { App, ServiceBuilder }
+import core.json_codec
+import core.msgpack
+import core.types { AnyData, Record, dig_int, dig_str, empty_record }
+import http.router { encode_record_for, encode_records_for }
+import rule.builtin
+import schema.schema { Schema }
+import service.adapter { MemoryAdapter, ServicePort, cmp_any }
+import service.context { HeadersView, ParamsView, RuleContext }
+import service.error { ServiceError }
+import service.query { Query }
+import service.sqlite_adapter { SqliteAdapter }
+import std.fs
+import std.http
+import std.sqlite
+import std.sync
+import std.testing
+import std.time
+import store.cache { MemoryCache }
+import store.error { StoreError }
+import testing.toolkit { AppClient, SocketClient, build_ctx }
+
+fn mp_f64_map_bytes(b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int, b6: Int, b7: Int): Bytes {
+  buf = Buf.new()
+  buf.push_byte(129) // fixmap(1)
+  buf.push_byte(161) // fixstr(1)
+  buf.push_byte(120) // 'x'
+  buf.push_byte(203) // float64
+  buf.push_byte(b0)
+  buf.push_byte(b1)
+  buf.push_byte(b2)
+  buf.push_byte(b3)
+  buf.push_byte(b4)
+  buf.push_byte(b5)
+  buf.push_byte(b6)
+  buf.push_byte(b7)
+  buf.to_bytes()
+}
+
+pub fn main {
+  t = testing.Test.new()
+
+  // 1. A1.1: read_only checked before default_fn in Schema.validate
+  t.test("A1.1 read_only checked before default_fn", () {
+    sc = Schema.builder()
+      .str("name")
+      .str("role", read_only: true, default_fn: (): AnyData { "member" })
+      .build()
+
+    d_ok: Record = ["name": "ada"]
+    errs_ok = sc.validate(d_ok, :create)
+    t.check(errs_ok.size == 0 && (dig_str(d_ok, "role") ?? "") == "member", "A1.1 create without read_only field injects default")
+
+    d_bad: Record = ["name": "ada", "role": "admin"]
+    errs_bad = sc.validate(d_bad, :create)
+    t.check(errs_bad.size == 1 && errs_bad[0].field == "role" && errs_bad[0].msg == "is read-only", "A1.1 create with client read_only value fails")
+    nil
+  })
+
+  // 2. A1.2: ParamsView.set invalidates RuleContext.cached_query via version
+  t.test("A1.2 ParamsView.set invalidates cached_query", () {
+    ctx = RuleContext.new("/items", :find, params: ParamsView.new([("$limit", "10")]))
+    q1 = ctx.query()
+    t.check((q1.limit ?? 0) == 10, "A1.2 initial cached query limit is 10")
+    ctx.params.set("$limit", "5")
+    q2 = ctx.query()
+    t.check((q2.limit ?? 0) == 5, "A1.2 cached query refreshed after ParamsView.set")
+    nil
+  })
+
+  // 3. A1.3: Query.apply_limit_caps(nil, 25) sets limit when limit & default_limit are nil
+  t.test("A1.3 Query.apply_limit_caps max_limit fallback", () {
+    q = Query.parse([])
+    q.apply_limit_caps(nil, 25)
+    t.check((q.limit ?? 0) == 25, "A1.3 apply_limit_caps(nil, 25) sets q.limit == 25")
+    nil
+  })
+
+  // 4. A2.1: Finite Float64 params preserved in WebSocket RPC frames
+  t.test("A2.1 WS Float64 params preserved", () {
+    seen = sync.Mutex(Array(String)).new([])
+    sc = Schema.builder().str("name").float("price").build()
+    ws_app = App.builder()
+      .use_memory("/prices", schema: sc, setup: (sb: ServiceBuilder) {
+        sb.before((ctx: RuleContext): ServiceError? {
+          if v = ctx.params.get("price[$gte]") {
+            seen.with (arr) { arr.push(v) }
+          }
+          nil
+        }, on: :find)
+      })
+      .build()
+
+    c = AppClient.new(ws_app)
+    _ = c.post("/prices", ["name": "cheap", "price": 10.0])
+    _ = c.post("/prices", ["name": "fancy", "price": 15.0])
+
+    sock = SocketClient.open(ws_app, ws_id: 101)
+    reply = sock.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/prices\",\"params\":{\"price[$gte]\":12.5}}")
+    sock.close()
+    got_param = seen.with (arr): String {
+      if arr.size > 0 { return arr[arr.size - 1] }
+      ""
+    }
+    t.check(got_param == "12.5", "A2.1 WS Float64 param received as string 12.5")
+    if r = json_codec.decode_record(reply) {
+      if rv = r.get("result") {
+        switch rv {
+          case arr: Array(AnyData) {
+            t.check(arr.size == 1, "A2.1 WS find filtered by Float64 param")
+          }
+          else { t.check(false, "A2.1 WS find result not array") }
+        }
+      } else { t.check(false, "A2.1 WS find missing result") }
+    } else _ { t.check(false, "A2.1 WS find reply invalid JSON") }
+    nil
+  })
+
+  // 5. A2.2: cache rule checks q.parse_error before :find cache lookup
+  t.test("A2.2 cache checks q.parse_error before :find lookup", () {
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000)
+    cached_app = App.builder()
+      .use_memory("/items", setup: (sb: ServiceBuilder) {
+        sb.before(c_rule, on: :all)
+        sb.after(c_rule, on: :all)
+      })
+      .build()
+
+    c = AppClient.new(cached_app)
+    _ = c.post("/items", ["name": "one"])
+    r_warm = c.get("/items")
+    t.check(r_warm.status() == 200, "A2.2 warm cache GET /items 200")
+    r_bad = c.get("/items?$limit=abc")
+    t.check(r_bad.status() == 400, "A2.2 GET /items?$limit=abc returns 400 after warm cache")
+    nil
+  })
+
+  // 6. A2.3: ISO-8601 String vs time.Time in cmp_any + :time_t queries on MemoryAdapter & SqliteAdapter
+  t.test("A2.3 ISO-8601 String vs time.Time comparison and adapter queries", () {
+    t1 = time.Time.parse_iso("2026-01-01T00:00:00Z") ?? time.now()
+    t2 = time.Time.parse_iso("2026-06-01T00:00:00Z") ?? time.now()
+    t.check(cmp_any("2026-01-01T00:00:00Z", t1) == 0, "A2.3 cmp_any ISO string == Time")
+    t.check(cmp_any("2026-01-01T00:00:00Z", t2) < 0, "A2.3 cmp_any ISO string < Time")
+    t.check(cmp_any(t2, "2026-01-01T00:00:00Z") > 0, "A2.3 cmp_any Time > ISO string")
+
+    sc = Schema.builder().str("name").time("created_at").build()
+
+    // MemoryAdapter
+    ma = MemoryAdapter.create_new(schema: sc).to_port()
+    _ = ma.call_method(build_ctx("/ev", :create, data: ["name": "jan", "created_at": "2026-01-01T00:00:00Z"]))
+    _ = ma.call_method(build_ctx("/ev", :create, data: ["name": "jun", "created_at": "2026-06-01T00:00:00Z"]))
+    if gt_m = ma.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$gt]", "2026-03-01T00:00:00Z")]))) {
+      t.check(gt_m.list.size == 1 && (dig_str(gt_m.list[0], "name") ?? "") == "jun", "A2.3 MemoryAdapter :time_t $gt")
+    } else _ { t.check(false, "A2.3 MemoryAdapter :time_t $gt failed") }
+    if lt_m = ma.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$lt]", "2026-03-01T00:00:00Z")]))) {
+      t.check(lt_m.list.size == 1 && (dig_str(lt_m.list[0], "name") ?? "") == "jan", "A2.3 MemoryAdapter :time_t $lt")
+    } else _ { t.check(false, "A2.3 MemoryAdapter :time_t $lt failed") }
+
+    // SqliteAdapter
+    db_path = "/tmp/avant_alumna_hardening_time.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    if sa_raw = SqliteAdapter.create_new(db_path, "events", schema: sc) {
+      sa = sa_raw.to_port()
+      _ = sa.call_method(build_ctx("/ev", :create, data: ["name": "jan", "created_at": "2026-01-01T00:00:00Z"]))
+      _ = sa.call_method(build_ctx("/ev", :create, data: ["name": "jun", "created_at": "2026-06-01T00:00:00Z"]))
+      if gt_s = sa.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$gt]", "2026-03-01T00:00:00Z")]))) {
+        t.check(gt_s.list.size == 1 && (dig_str(gt_s.list[0], "name") ?? "") == "jun", "A2.3 SqliteAdapter :time_t $gt")
+      } else _ { t.check(false, "A2.3 SqliteAdapter :time_t $gt failed") }
+      if lt_s = sa.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$lt]", "2026-03-01T00:00:00Z")]))) {
+        t.check(lt_s.list.size == 1 && (dig_str(lt_s.list[0], "name") ?? "") == "jan", "A2.3 SqliteAdapter :time_t $lt")
+      } else _ { t.check(false, "A2.3 SqliteAdapter :time_t $lt failed") }
+    } else _ {
+      t.check(false, "A2.3 SqliteAdapter init failed")
+    }
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  // 7. A3.1: WS :create and :find with resource_id rejected with 400
+  t.test("A3.1 WS :create and :find reject resource id", () {
+    ws_app = App.builder().use_memory("/items").build()
+    sock = SocketClient.open(ws_app, ws_id: 102)
+    if rc = sock.call(:create, "/items", id: 1, resource_id: "99", data: ["name": "x"]) {
+      t.check((dig_int(rc, "error.status") ?? 0) == 400 && (dig_str(rc, "error.message") ?? "").contains("does not accept a resource id"), "A3.1 WS :create with resource_id returns 400")
+    } else _ { t.check(false, "A3.1 WS :create decode failed") }
+    if rf = sock.call(:find, "/items", id: 2, resource_id: "99") {
+      t.check((dig_int(rf, "error.status") ?? 0) == 400 && (dig_str(rf, "error.message") ?? "").contains("does not accept a resource id"), "A3.1 WS :find with resource_id returns 400")
+    } else _ { t.check(false, "A3.1 WS :find decode failed") }
+    sock.close()
+    nil
+  })
+
+  // 8. A3.2: cache :after :create keys cache write by result.rec["id"] instead of ctx.id
+  t.test("A3.2 cache :after :create uses result.rec id", () {
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000)
+
+    c_ctx = RuleContext.new("/items", :create, id: "poisoned")
+    c_ctx.phase = :after
+    c_ctx.set_record(["id": "real-42", "name": "ok"])
+    _ = (c_rule)(c_ctx)
+
+    g_poison = RuleContext.new("/items", :get, id: "poisoned")
+    _ = (c_rule)(g_poison)
+    t.check(!g_poison.result_set, "A3.2 poisoned ctx.id was not cached")
+
+    g_real = RuleContext.new("/items", :get, id: "real-42")
+    _ = (c_rule)(g_real)
+    t.check(g_real.result_set && (dig_str(g_real.result.rec, "name") ?? "") == "ok", "A3.2 result.rec id was cached")
+    nil
+  })
+
+  // 9. A3.3: msgpack Reader.read_f64 rejects raw IEEE-754 NaN, +Inf, -Inf
+  t.test("A3.3 msgpack rejects non-finite floats", () {
+    nan_bs = mp_f64_map_bytes(127, 248, 0, 0, 0, 0, 0, 0)
+    pinf_bs = mp_f64_map_bytes(127, 240, 0, 0, 0, 0, 0, 0)
+    ninf_bs = mp_f64_map_bytes(255, 240, 0, 0, 0, 0, 0, 0)
+
+    if _ = msgpack.decode_record(nan_bs) {
+      t.check(false, "A3.3 msgpack NaN must fail")
+    } else e {
+      t.check(e.message().contains("non-finite float"), "A3.3 msgpack rejects raw NaN")
+    }
+    if _ = msgpack.decode_record(pinf_bs) {
+      t.check(false, "A3.3 msgpack +Inf must fail")
+    } else e {
+      t.check(e.message().contains("non-finite float"), "A3.3 msgpack rejects raw +Inf")
+    }
+    if _ = msgpack.decode_record(ninf_bs) {
+      t.check(false, "A3.3 msgpack -Inf must fail")
+    } else e {
+      t.check(e.message().contains("non-finite float"), "A3.3 msgpack rejects raw -Inf")
+    }
+    nil
+  })
+
+  // 10. A3.4: schema :float_t rejects NaN and +Inf/-Inf
+  t.test("A3.4 schema :float_t rejects non-finite floats", () {
+    sc = Schema.builder().float("score").build()
+    e_nan = sc.validate(["score": 0.0 / 0.0], :create)
+    t.check(e_nan.size == 1, "A3.4 schema :float_t rejects NaN")
+    e_pinf = sc.validate(["score": 1.0 / 0.0], :create)
+    t.check(e_pinf.size == 1, "A3.4 schema :float_t rejects +Inf")
+    e_ninf = sc.validate(["score": -1.0 / 0.0], :create)
+    t.check(e_ninf.size == 1, "A3.4 schema :float_t rejects -Inf")
+    e_ok = sc.validate(["score": 3.14], :create)
+    t.check(e_ok.size == 0, "A3.4 schema :float_t accepts finite float")
+    nil
+  })
+
+  // 11. A4.1: MemoryRateLimitStore.hit rejects window_sec <= 0
+  t.test("A4.1 MemoryRateLimitStore.hit rejects non-positive window_sec", () {
+    rls = builtin.MemoryRateLimitStore.create_new()
+    switch rls.hit("k", 0) {
+      case e: StoreError { t.check(e.message().contains("window_sec"), "A4.1 hit(window_sec: 0) returns StoreError") }
+      else { t.check(false, "A4.1 hit(window_sec: 0) must fail") }
+    }
+    switch rls.hit("k", -5) {
+      case e: StoreError { t.check(e.message().contains("window_sec"), "A4.1 hit(window_sec: -5) returns StoreError") }
+      else { t.check(false, "A4.1 hit(window_sec: -5) must fail") }
+    }
+    nil
+  })
+
+  // 12. A4.2: builtin.rate_limit(limit: 1, window_sec: 0) panics
+  t.test("A4.2 rate_limit(window_sec: 0) panics", () {
+    h = spawn {
+      _ = builtin.rate_limit(limit: 1, window_sec: 0)
+      0
+    }
+    if _ = h.join() {
+      t.check(false, "A4.2 rate_limit(window_sec: 0) must panic")
+    } else e {
+      t.check(e.what.contains("window_sec"), "A4.2 rate_limit(window_sec: 0) panicked with message")
+    }
+    nil
+  })
+
+  // 13. A5.1: Dotted WebSocket header received intact by service rule
+  t.test("A5.1 dotted WebSocket header received intact", () {
+    seen_tenant = sync.Mutex(Array(String)).new([])
+    ws_app = App.builder()
+      .use_memory("/items", setup: (sb: ServiceBuilder) {
+        sb.before((ctx: RuleContext): ServiceError? {
+          if v = ctx.headers.get("x.tenant") {
+            seen_tenant.with (arr) { arr.push(v) }
+          }
+          nil
+        }, on: :find)
+      })
+      .build()
+
+    sock = SocketClient.open(ws_app, ws_id: 103, headers: [http.Header { name: "x.tenant", value: "acme" }])
+    _ = sock.call(:find, "/items", id: 1)
+    sock.close()
+    got_tenant = seen_tenant.with (arr): String {
+      if arr.size > 0 { return arr[arr.size - 1] }
+      ""
+    }
+    t.check(got_tenant == "acme", "A5.1 dotted WS header x.tenant received as acme")
+    nil
+  })
+
+  // 14. A5.2: Dotted store keys alumna.sid, alumna.cache.fgen, alumna.t0
+  t.test("A5.2 dotted store keys alumna.sid, alumna.cache.fgen, alumna.t0", () {
+    // alumna.sid: rotate -> stop must delete rotated sid2 even when cookie still has sid1
+    sess = builtin.Session.create_new(same_site: :lax)
+    s_rule = sess.rule()
+    login_ctx = RuleContext.new("/login", :create)
+    sid1 = if s = sess.start(login_ctx, ["user_id": "u1"]) { s } else _ { "" }
+    h1 = HeadersView.empty()
+    h1.set("Cookie", "alumna.sid=${sid1}")
+    req_ctx = RuleContext.new("/secret", :get, headers: h1)
+    _ = (s_rule)(req_ctx)
+    sid2 = if s = sess.rotate(req_ctx, ["user_id": "u1", "role": "admin"]) { s } else _ { "" }
+    // req_ctx.headers still has sid1, but req_ctx.store["alumna.sid"] has sid2
+    _ = sess.stop(req_ctx)
+    h2 = HeadersView.empty()
+    h2.set("Cookie", "alumna.sid=${sid2}")
+    check_ctx = RuleContext.new("/secret", :get, headers: h2)
+    if err = (s_rule)(check_ctx) {
+      t.check(err.status == 401, "A5.2 Session.stop deleted rotated sid2 via alumna.sid")
+    } else {
+      t.check(false, "A5.2 rotated sid2 should be rejected after stop")
+    }
+
+    // alumna.cache.fgen: stale :find must not be cached when generation changed mid-flight
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000)
+    f_ctx = RuleContext.new("/items", :find)
+    _ = (c_rule)(f_ctx) // stores alumna.cache.fgen = 0
+    // Concurrent write bumps fgen to 1
+    w_ctx = RuleContext.new("/items", :create)
+    w_ctx.phase = :after
+    w_ctx.set_record(["id": "1", "name": "fresh"])
+    _ = (c_rule)(w_ctx)
+    // Original :find finishes with stale result
+    f_ctx.phase = :after
+    stale_rec: Record = ["id": "0", "name": "stale"]
+    f_ctx.set_records([stale_rec])
+    _ = (c_rule)(f_ctx)
+    // Subsequent :find must NOT hit stale cached list
+    f_check = RuleContext.new("/items", :find)
+    _ = (c_rule)(f_check)
+    t.check(!f_check.result_set, "A5.2 cache skipped storing stale find on alumna.cache.fgen mismatch")
+
+    // alumna.t0: logger reads elapsed ms from ctx.store["alumna.t0"]
+    log_lines = sync.Mutex(Array(String)).new([])
+    l_rule = builtin.logger((line: String) { log_lines.with (xs) { xs.push(line) } })
+    l_ctx = RuleContext.new("/ping", :get, http_method: "GET")
+    _ = (l_rule)(l_ctx) // sets ctx.store["alumna.t0"]
+    if t0_v = l_ctx.store.get("alumna.t0") {
+      switch t0_v {
+        case t0_us: Int { l_ctx.store["alumna.t0"] = t0_us - 50000 }
+        else { }
+      }
+    }
+    l_ctx.phase = :after
+    _ = (l_rule)(l_ctx)
+    line_out = log_lines.with (xs): String {
+      if xs.size > 0 { return xs[0] }
+      ""
+    }
+    t.check(line_out.size > 0 && !line_out.contains(" 0.0ms"), "A5.2 logger read elapsed ms from alumna.t0")
+    nil
+  })
+
+  // 15. A6.1: MemoryAdapter.create/update/patch propagate msgpack.decode_record errors as 400
+  t.test("A6.1 MemoryAdapter propagates msgpack decode errors as 400", () {
+    ma = MemoryAdapter.create_new()
+    id1 = ""
+    if r = ma.create(build_ctx("/items", :create, data: ["name": "ok"])) {
+      id1 = dig_str(r, "id") ?? ""
+    } else _ { }
+
+    if _ = ma.create(build_ctx("/items", :create, data: ["x": 0.0 / 0.0])) {
+      t.check(false, "A6.1 MemoryAdapter.create NaN must fail")
+    } else e {
+      t.check(e.status == 400, "A6.1 MemoryAdapter.create NaN returns 400")
+    }
+    if _ = ma.update(build_ctx("/items", :update, id: id1, data: ["x": 0.0 / 0.0])) {
+      t.check(false, "A6.1 MemoryAdapter.update NaN must fail")
+    } else e {
+      t.check(e.status == 400, "A6.1 MemoryAdapter.update NaN returns 400")
+    }
+    if _ = ma.patch(build_ctx("/items", :patch, id: id1, data: ["x": 0.0 / 0.0])) {
+      t.check(false, "A6.1 MemoryAdapter.patch NaN must fail")
+    } else e {
+      t.check(e.status == 400, "A6.1 MemoryAdapter.patch NaN returns 400")
+    }
+    nil
+  })
+
+  // 16. A7.1: WS encode failure on ctx.store clears store_json to "{}" and on result.rec returns WS error frame
+  t.test("A7.1 WS encode failure clears store_json and returns error frame", () {
+    observed_auth = sync.Mutex(Array(String)).new([])
+    ws_port = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        out: Array(Record) = []
+        out
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        mode = ctx.id ?? ""
+        ok_rec: Record = ["ok": true]
+        if mode == "set_auth" {
+          ctx.store["auth"] = "admin"
+          return ok_rec
+        }
+        if mode == "check_auth" {
+          val = dig_str(ctx.store, "auth") ?? "none"
+          observed_auth.with (arr) { arr.push(val) }
+          return ok_rec
+        }
+        if mode == "poison_store" {
+          ctx.store["bad"] = 0.0 / 0.0
+          return ok_rec
+        }
+        if mode == "bad_rec" {
+          bad_r: Record = ["bad": 0.0 / 0.0]
+          return bad_r
+        }
+        ok_rec
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError { nil },
+      (): Void | ServiceError { nil }
+    )
+    ws_app = App.builder().use_service("/ws", ws_port).build()
+    sock = SocketClient.open(ws_app, ws_id: 104)
+
+    _ = sock.call(:get, "/ws", id: 1, resource_id: "set_auth")
+    _ = sock.call(:get, "/ws", id: 2, resource_id: "check_auth")
+    auth1 = observed_auth.with (arr): String {
+      if arr.size > 0 { return arr[arr.size - 1] }
+      ""
+    }
+    t.check(auth1 == "admin", "A7.1 WS session store persisted auth")
+
+    _ = sock.call(:get, "/ws", id: 3, resource_id: "poison_store")
+    _ = sock.call(:get, "/ws", id: 4, resource_id: "check_auth")
+    auth2 = observed_auth.with (arr): String {
+      if arr.size > 0 { return arr[arr.size - 1] }
+      ""
+    }
+    t.check(auth2 == "none", "A7.1 WS store encode failure cleared store_json")
+
+    if bad_reply = sock.call(:get, "/ws", id: 5, resource_id: "bad_rec") {
+      t.check((dig_int(bad_reply, "error.status") ?? 0) == 500 && (dig_str(bad_reply, "error.message") ?? "").contains("Failed to encode response"), "A7.1 WS result encode failure returns 500 error frame")
+    } else _ {
+      t.check(false, "A7.1 WS bad_rec decode failed")
+    }
+    sock.close()
+    nil
+  })
+
+  // 17. A7.2: HTTP encode_record_for / encode_records_for propagate CodecError -> 500
+  t.test("A7.2 HTTP encode errors return 500", () {
+    bad_rec: Record = ["x": 0.0 / 0.0]
+    if _ = encode_record_for(:json, bad_rec) {
+      t.check(false, "A7.2 encode_record_for NaN must fail")
+    } else _ {
+      t.check(true, "A7.2 encode_record_for propagates CodecError")
+    }
+    if _ = encode_records_for(:json, [bad_rec]) {
+      t.check(false, "A7.2 encode_records_for NaN must fail")
+    } else _ {
+      t.check(true, "A7.2 encode_records_for propagates CodecError")
+    }
+
+    bad_port = ServicePort.new(
+      nil,
+      (ctx: RuleContext): Array(Record) | ServiceError {
+        r: Record = ["x": 0.0 / 0.0]
+        [r]
+      },
+      (ctx: RuleContext): Record? | ServiceError {
+        r: Record = ["x": 0.0 / 0.0]
+        r
+      },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Record | ServiceError { empty_record() },
+      (ctx: RuleContext): Void | ServiceError { nil },
+      (): Void | ServiceError { nil }
+    )
+    http_app = App.builder().use_service("/bad", bad_port).build()
+    c = AppClient.new(http_app)
+    r_one = c.get("/bad/1")
+    t.check(r_one.status() == 500 && r_one.body_text().contains("Failed to encode response"), "A7.2 HTTP GET record encode error -> 500")
+    r_list = c.get("/bad")
+    t.check(r_list.status() == 500 && r_list.body_text().contains("Failed to encode response"), "A7.2 HTTP GET list encode error -> 500")
+    nil
+  })
+
+  // 18. A7.3: cache rule deletes cached key on json_codec.encode_record failure during :after :update
+  t.test("A7.3 cache deletes stale key on encode failure during :after :update", () {
+    mc = MemoryCache.create_new()
+    c_rule = builtin.cache(mc.to_port(), 5000)
+
+    // Warm cache for id "1"
+    w_ctx = RuleContext.new("/items", :get, id: "1")
+    w_ctx.phase = :after
+    w_ctx.set_record(["id": "1", "name": "v1"])
+    _ = (c_rule)(w_ctx)
+
+    g1 = RuleContext.new("/items", :get, id: "1")
+    _ = (c_rule)(g1)
+    t.check(g1.result_set, "A7.3 cache initially warm for id 1")
+
+    // :after :update with unencodable float must delete cached key
+    u_ctx = RuleContext.new("/items", :update, id: "1")
+    u_ctx.phase = :after
+    u_ctx.set_record(["id": "1", "bad": 0.0 / 0.0])
+    _ = (c_rule)(u_ctx)
+
+    g2 = RuleContext.new("/items", :get, id: "1")
+    _ = (c_rule)(g2)
+    t.check(!g2.result_set, "A7.3 cached key deleted after :update encode failure")
+    nil
+  })
+
+  // 19. A7.4: MemoryAdapter.create with unique_fields + NaN returns 400 and does NOT increment next_id
+  t.test("A7.4 MemoryAdapter.create NaN does not increment next_id", () {
+    sc = Schema.builder().str("email", unique: true).float("score", required: false).build()
+    ma = MemoryAdapter.create_new(schema: sc)
+
+    if _ = ma.create(build_ctx("/items", :create, data: ["email": "a@b.com", "score": 0.0 / 0.0])) {
+      t.check(false, "A7.4 create with NaN must fail")
+    } else e {
+      t.check(e.status == 400, "A7.4 create with unique_fields + NaN returns 400")
+    }
+
+    if r = ma.create(build_ctx("/items", :create, data: ["email": "a@b.com", "score": 1.5])) {
+      t.check((dig_str(r, "id") ?? "") == "1", "A7.4 subsequent valid create gets id 1")
+    } else _ {
+      t.check(false, "A7.4 subsequent valid create failed")
+    }
+    nil
+  })
+
+  // 20. A7.5: SqliteAdapter propagates corrupt JSON row across get, find, patch, and create (with unique_fields)
+  t.test("A7.5 SqliteAdapter propagates corrupt JSON row as 500", () {
+    db_path = "/tmp/avant_alumna_hardening_corrupt.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+
+    sc = Schema.builder().str("email", unique: true).build()
+    if sa = SqliteAdapter.create_new(db_path, "items", schema: sc) {
+      if db = sqlite.open(db_path) {
+        _ = db.exec("INSERT INTO items (doc) VALUES ('{corrupt')")
+        _ = db.close()
+      } else _ {
+        t.check(false, "A7.5 failed to open sqlite db")
+      }
+
+      switch sa.get(build_ctx("/items", :get, id: "1")) {
+        case e: ServiceError { t.check(e.status == 500, "A7.5 sqlite get corrupt row returns 500") }
+        else { t.check(false, "A7.5 sqlite get corrupt row must 500") }
+      }
+
+      if _ = sa.find(build_ctx("/items", :find)) {
+        t.check(false, "A7.5 sqlite find corrupt row must 500")
+      } else e {
+        t.check(e.status == 500, "A7.5 sqlite find corrupt row returns 500")
+      }
+
+      if _ = sa.patch(build_ctx("/items", :patch, id: "1", data: ["email": "x@y.com"])) {
+        t.check(false, "A7.5 sqlite patch corrupt row must 500")
+      } else e {
+        t.check(e.status == 500, "A7.5 sqlite patch corrupt row returns 500")
+      }
+
+      if _ = sa.create(build_ctx("/items", :create, data: ["email": "new@y.com"])) {
+        t.check(false, "A7.5 sqlite create with unique_fields and corrupt row must 500")
+      } else e {
+        t.check(e.status == 500, "A7.5 sqlite create with unique_fields and corrupt row returns 500")
+      }
+    } else _ {
+      t.check(false, "A7.5 SqliteAdapter init failed")
+    }
+
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  t.finish()
+}
