@@ -586,7 +586,11 @@ pub const class MemoryAdapter {
   pub fn create(ctx: RuleContext): Record | ServiceError {
     raw_in = msgpack.encode_record(ctx.data)
     res = self.state.with (st): MemOpResult {
-      cand = if r = msgpack.decode_record(raw_in) { r } else _ { empty_record() }
+      cand = if r = msgpack.decode_record(raw_in) {
+        r
+      } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
       if dup = st.find_dup_field(self.unique_fields, raw_in, "") {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
@@ -614,7 +618,11 @@ pub const class MemoryAdapter {
       if !st.store.has(id) {
         return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
       }
-      cand = if r = msgpack.decode_record(raw_in) { r } else _ { empty_record() }
+      cand = if r = msgpack.decode_record(raw_in) {
+        r
+      } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
       if dup = st.find_dup_field(self.unique_fields, raw_in, id) {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
@@ -638,8 +646,16 @@ pub const class MemoryAdapter {
     raw_delta = msgpack.encode_record(ctx.data)
     res = self.state.with (st): MemOpResult {
       if existing_bs = st.store.get(id) {
-        merged = if r = msgpack.decode_record(existing_bs) { r } else _ { empty_record() }
-        delta = if r = msgpack.decode_record(raw_delta) { r } else _ { empty_record() }
+        merged = if r = msgpack.decode_record(existing_bs) {
+          r
+        } else _ {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 500, err_msg: "failed to decode stored record" }
+        }
+        delta = if r = msgpack.decode_record(raw_delta) {
+          r
+        } else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+        }
         if unset_v = delta.get("$unset") {
           switch unset_v {
             case uh: Hash(String, AnyData) {
