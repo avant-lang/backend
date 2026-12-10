@@ -140,6 +140,12 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
     }
     fa = num_as_f64(a) ?? 0.0
     fb = num_as_f64(b) ?? 0.0
+    if fa != fa {
+      return if fb != fb { 0 } else { -1 }
+    }
+    if fb != fb {
+      return 1
+    }
     if fa < fb { return -1 }
     if fa > fb { return 1 }
     return 0

@@ -674,6 +674,8 @@ pub const class Session {
             ctx.store["alumna.sid"] = sid
             return nil
           } else _ {
+            ctx.store.delete(sess.store_key)
+            ctx.store.delete("alumna.sid")
             return ServiceError.unauthorized("Corrupt session")
           }
         }
@@ -887,6 +889,7 @@ pub fn jwt_rule(
     if ctx.http_method == "OPTIONS" || has_provider(skips, ctx.provider) {
       return nil
     }
+    ctx.store.delete(store_key)
     raw_hdr = ctx.headers.get(header) ?? ""
     if raw_hdr.size == 0 {
       if required {

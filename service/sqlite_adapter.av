@@ -228,6 +228,16 @@ pub const class SqliteAdapter {
       _ = lock
       db = if d = open_table_db(self.db_path, self.table) { d } else _ { return -500 }
       defer db.close()
+      chk = if s = db.prepare("SELECT 1 FROM ${self.table} WHERE id = ?1") { s } else _ { return -500 }
+      _ = chk.bind_int(1, id_num)
+      exists = if b = chk.step() { b } else _ {
+        _ = chk.close()
+        return -500
+      }
+      _ = chk.close()
+      if !exists {
+        return 0
+      }
       if cand = json_codec.decode_record(raw_json) {
         if uerr = self.check_unique_db(db, cand, id_str) {
           return if uerr.status == 422 { -422 } else { -500 }
