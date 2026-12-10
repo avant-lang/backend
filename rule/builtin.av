@@ -158,9 +158,36 @@ pub fn logger(sink: fn(String)): Rule {
       200
     }
     full_path = if id = ctx.id { "${ctx.path}/${id}" } else { ctx.path }
-    (sink)("${ctx.remote_ip} \"${ctx.http_method} ${full_path}\" ${status} ${whole}.${frac}ms")
+    remote = sanitize_log_field(ctx.remote_ip)
+    meth = sanitize_log_field(ctx.http_method)
+    safe_path = sanitize_log_field(full_path)
+    (sink)("${remote} \"${meth} ${safe_path}\" ${status} ${whole}.${frac}ms")
     nil
   }
+}
+
+fn sanitize_log_field(s: String): String {
+  clean = true
+  for i in 0..s.size {
+    b = s[i]
+    if b < 32 || b == 127 || b == 34 {
+      clean = false
+      break
+    }
+  }
+  if clean {
+    return s
+  }
+  out = Buf.new(s.size)
+  for i in 0..s.size {
+    b = s[i]
+    if b < 32 || b == 127 || b == 34 {
+      out.push_byte(32)
+    } else {
+      out.push_byte(b)
+    }
+  }
+  out.to_s()
 }
 
 // ---- 5. Rate Limiter ----
