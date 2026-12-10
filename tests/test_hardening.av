@@ -1084,5 +1084,98 @@ pub fn main {
     nil
   })
 
+  // 33. Extreme TTL/window values are clamped so deadline arithmetic never overflows
+  t.test("MemoryRateLimitStore, MemorySessionStore, and MemoryCache clamp extreme TTL/window values", () {
+    max_i64 = 9223372036854775807
+
+    rl = builtin.MemoryRateLimitStore.create_new()
+    h1 = rl.hit("k-max", max_i64)
+    t.check(if h = h1 { h.count == 1 && h.reset_unix > time.now().sec } else _ { false }, "MemoryRateLimitStore.hit first call with max window_sec succeeds without overflow")
+    h2 = rl.hit("k-max", max_i64)
+    t.check(if h = h2 { h.count == 2 && h.reset_unix > time.now().sec } else _ { false }, "MemoryRateLimitStore.hit second call with max window_sec stays in same window")
+
+    ss = builtin.MemorySessionStore.create_new()
+    t.check(
+      switch ss.set("sid-max", "{\"uid\":\"u1\"}", max_i64) {
+        case StoreError { false }
+        else { true }
+      },
+      "MemorySessionStore.set with max ttl_sec succeeds"
+    )
+    t.check(
+      if got = ss.get("sid-max") {
+        got == "{\"uid\":\"u1\"}"
+      } else _ {
+        false
+      },
+      "MemorySessionStore.get returns entry set with max ttl_sec"
+    )
+
+    mc = MemoryCache.create_new()
+    t.check(
+      switch mc.set("k-max", "v1".bytes, ttl_ms: max_i64) {
+        case StoreError { false }
+        else { true }
+      },
+      "MemoryCache.set with max ttl_ms succeeds"
+    )
+    t.check(
+      if got = mc.get("k-max") {
+        (String.from_utf8(got) ?? "") == "v1"
+      } else _ {
+        false
+      },
+      "MemoryCache.get returns entry set with max ttl_ms"
+    )
+    t.check(
+      if inserted = mc.set_nx("k-nx-max", "v2".bytes, ttl_ms: max_i64) {
+        inserted
+      } else _ {
+        false
+      },
+      "MemoryCache.set_nx with max ttl_ms inserts entry"
+    )
+    t.check(
+      if got = mc.get("k-nx-max") {
+        (String.from_utf8(got) ?? "") == "v2"
+      } else _ {
+        false
+      },
+      "MemoryCache.get returns entry inserted via set_nx with max ttl_ms"
+    )
+    t.check(
+      if inserted = mc.set_nx("k-nx-max", "v3".bytes, ttl_ms: max_i64) {
+        !inserted
+      } else _ {
+        false
+      },
+      "MemoryCache.set_nx sees live entry set with max ttl_ms"
+    )
+    nil
+  })
+
+  // 34. jwt_verify with iss: "" rejects missing and null iss claims
+  t.test("jwt_verify with empty iss rejects absent and null iss claims", () {
+    secret = "hardening-empty-iss-secret"
+    tok_null_iss = if s = builtin.jwt_encode(["sub": "u1", "iss": nil], secret) { s } else _ { "" }
+    t.check(
+      if _ = builtin.jwt_verify(tok_null_iss, secret, iss: "") { false } else e { e.status == 401 },
+      "jwt_verify with iss: '' rejects null iss with 401"
+    )
+
+    tok_absent_iss = if s = builtin.jwt_encode(["sub": "u1"], secret) { s } else _ { "" }
+    t.check(
+      if _ = builtin.jwt_verify(tok_absent_iss, secret, iss: "") { false } else e { e.status == 401 },
+      "jwt_verify with iss: '' rejects absent iss with 401"
+    )
+
+    tok_empty_iss = if s = builtin.jwt_encode(["sub": "u1", "iss": ""], secret) { s } else _ { "" }
+    t.check(
+      if _ = builtin.jwt_verify(tok_empty_iss, secret, iss: "") { true } else _ { false },
+      "jwt_verify with iss: '' accepts explicit empty string iss"
+    )
+    nil
+  })
+
   t.finish()
 }

@@ -288,9 +288,11 @@ pub const class MemoryRateLimitStore {
     if window_sec <= 0 {
       return StoreError { msg: "window_sec must be > 0" }
     }
+    max_ttl_sec = 3153600000
+    clamped_sec = if window_sec > max_ttl_sec { max_ttl_sec } else { window_sec }
     now = now_ms()
-    wall_reset = time.now().sec + window_sec
-    win_ms = window_sec * 1000
+    wall_reset = time.now().sec + clamped_sec
+    win_ms = clamped_sec * 1000
     self.state.with (st): RateHit {
       st.maybe_prune(now)
       if ent = st.entries.get(key) {
@@ -640,13 +642,15 @@ pub const class MemorySessionStore {
     if ttl_sec <= 0 {
       return StoreError { msg: "ttl_sec must be > 0" }
     }
+    max_ttl_sec = 3153600000
+    clamped_sec = if ttl_sec > max_ttl_sec { max_ttl_sec } else { ttl_sec }
     now = now_ms()
     self.state.with (st) {
       st.maybe_prune(now)
       if st.entries.get(id).is_nil() {
         st.evict_if_full(now)
       }
-      st.entries[id] = SessionEntry { payload: payload, deadline_ms: now + ttl_sec * 1000 }
+      st.entries[id] = SessionEntry { payload: payload, deadline_ms: now + clamped_sec * 1000 }
     }
     return
   }
@@ -959,7 +963,11 @@ pub fn jwt_verify(
     }
   }
   if want_iss = iss {
-    if (dig_str(claims, "iss") ?? "") != want_iss {
+    if got_iss = dig_str(claims, "iss") {
+      if got_iss != want_iss {
+        return ServiceError.unauthorized("Invalid token issuer")
+      }
+    } else {
       return ServiceError.unauthorized("Invalid token issuer")
     }
   }

@@ -132,16 +132,18 @@ pub const class MemoryCache {
   }
 
   pub fn set(key: String, value: Bytes, ttl_ms: Int? = nil): Void | StoreError {
-    exp = if t = ttl_ms {
+    max_ttl_ms = 3153600000000
+    clamped_ttl = if t = ttl_ms {
       if t <= 0 {
         panic("Cache ttl_ms must be > 0")
       }
-      now_ms() + t
+      if t > max_ttl_ms { max_ttl_ms } else { t }
     } else {
       0
     }
-    now = now_ms()
     self.state.with (st) {
+      now = now_ms()
+      exp = if clamped_ttl > 0 { now + clamped_ttl } else { 0 }
       st.maybe_prune(now)
       st.evict_if_full(key, now)
       st.entries[key] = CacheEntry { value: value, expires_at: exp }
@@ -150,16 +152,18 @@ pub const class MemoryCache {
   }
 
   pub fn set_nx(key: String, value: Bytes, ttl_ms: Int? = nil): Bool | StoreError {
-    exp = if t = ttl_ms {
+    max_ttl_ms = 3153600000000
+    clamped_ttl = if t = ttl_ms {
       if t <= 0 {
         panic("Cache ttl_ms must be > 0")
       }
-      now_ms() + t
+      if t > max_ttl_ms { max_ttl_ms } else { t }
     } else {
       0
     }
-    now = now_ms()
     self.state.with (st): Bool {
+      now = now_ms()
+      exp = if clamped_ttl > 0 { now + clamped_ttl } else { 0 }
       st.maybe_prune(now)
       if ent = st.entries.get(key) {
         if ent.expires_at == 0 || now < ent.expires_at {
