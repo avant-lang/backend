@@ -1177,5 +1177,87 @@ pub fn main {
     nil
   })
 
+  // 35. Ordering filters ($lt, $lte, $gt, $gte) reject absent, null, and mismatched-type fields across MemoryAdapter and SqliteAdapter
+  t.test("Ordering filters reject absent, null, and mismatched-type fields on MemoryAdapter and SqliteAdapter", () {
+    sc_num = Schema.builder().str("name").int("score", required: false).build()
+    sc_time = Schema.builder().str("name").time("created_at", required: false).build()
+
+    check_num_adapter = (label: String, port: ServicePort) {
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "absent"]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "null_score", "score": nil]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "str_score", "score": "n/a"]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "bool_score", "score": true]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "low", "score": 5]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "eq", "score": 10]))
+      _ = port.call_method(build_ctx("/scores", :create, data: ["name": "high", "score": 15]))
+
+      if r_lt = port.call_method(build_ctx("/scores", :find, params: ParamsView.new([("score[$lt]", "10")]))) {
+        t.check(r_lt.list.size == 1 && (dig_str(r_lt.list[0], "name") ?? "") == "low", "${label} $lt matches only numeric 5 (excludes absent, null, bool, string)")
+      } else _ { t.check(false, "${label} $lt query failed") }
+
+      if r_lte = port.call_method(build_ctx("/scores", :find, params: ParamsView.new([("score[$lte]", "10")]))) {
+        t.check(r_lte.list.size == 2, "${label} $lte matches only numeric 5 and 10")
+      } else _ { t.check(false, "${label} $lte query failed") }
+
+      if r_gt = port.call_method(build_ctx("/scores", :find, params: ParamsView.new([("score[$gt]", "10")]))) {
+        t.check(r_gt.list.size == 1 && (dig_str(r_gt.list[0], "name") ?? "") == "high", "${label} $gt matches only numeric 15 (excludes string, absent, null, bool)")
+      } else _ { t.check(false, "${label} $gt query failed") }
+
+      if r_gte = port.call_method(build_ctx("/scores", :find, params: ParamsView.new([("score[$gte]", "10")]))) {
+        t.check(r_gte.list.size == 2, "${label} $gte matches only numeric 10 and 15")
+      } else _ { t.check(false, "${label} $gte query failed") }
+    }
+
+    check_time_adapter = (label: String, port: ServicePort) {
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "absent"]))
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "null_ts", "created_at": nil]))
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "bad_ts", "created_at": "not-a-date"]))
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "jan", "created_at": "2026-01-01T00:00:00Z"]))
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "mar", "created_at": "2026-03-01T00:00:00Z"]))
+      _ = port.call_method(build_ctx("/ev", :create, data: ["name": "jun", "created_at": "2026-06-01T00:00:00Z"]))
+
+      if r_gt = port.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$gt]", "2026-03-01T00:00:00Z")]))) {
+        t.check(r_gt.list.size == 1 && (dig_str(r_gt.list[0], "name") ?? "") == "jun", "${label} ISO-8601 $gt matches only jun")
+      } else _ { t.check(false, "${label} ISO-8601 $gt query failed") }
+
+      if r_gte = port.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$gte]", "2026-03-01T00:00:00Z")]))) {
+        t.check(r_gte.list.size == 2, "${label} ISO-8601 $gte matches mar and jun")
+      } else _ { t.check(false, "${label} ISO-8601 $gte query failed") }
+
+      if r_lt = port.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$lt]", "2026-03-01T00:00:00Z")]))) {
+        t.check(r_lt.list.size == 1 && (dig_str(r_lt.list[0], "name") ?? "") == "jan", "${label} ISO-8601 $lt matches only jan")
+      } else _ { t.check(false, "${label} ISO-8601 $lt query failed") }
+
+      if r_lte = port.call_method(build_ctx("/ev", :find, params: ParamsView.new([("created_at[$lte]", "2026-03-01T00:00:00Z")]))) {
+        t.check(r_lte.list.size == 2, "${label} ISO-8601 $lte matches jan and mar")
+      } else _ { t.check(false, "${label} ISO-8601 $lte query failed") }
+    }
+
+    // MemoryAdapter
+    check_num_adapter("MemoryAdapter", MemoryAdapter.create_new(schema: sc_num).to_port())
+    check_time_adapter("MemoryAdapter", MemoryAdapter.create_new(schema: sc_time).to_port())
+
+    // SqliteAdapter
+    db_num = "/tmp/avant_alumna_hardening_order_num.db"
+    db_time = "/tmp/avant_alumna_hardening_order_time.db"
+    for p in [db_num, "${db_num}-wal", "${db_num}-shm", db_time, "${db_time}-wal", "${db_time}-shm"] {
+      _ = fs.delete(p)
+    }
+    if sa_num = SqliteAdapter.create_new(db_num, "scores", schema: sc_num) {
+      check_num_adapter("SqliteAdapter", sa_num.to_port())
+    } else _ {
+      t.check(false, "SqliteAdapter numeric ordering init failed")
+    }
+    if sa_time = SqliteAdapter.create_new(db_time, "events", schema: sc_time) {
+      check_time_adapter("SqliteAdapter", sa_time.to_port())
+    } else _ {
+      t.check(false, "SqliteAdapter time ordering init failed")
+    }
+    for p in [db_num, "${db_num}-wal", "${db_num}-shm", db_time, "${db_time}-wal", "${db_time}-shm"] {
+      _ = fs.delete(p)
+    }
+    nil
+  })
+
   t.finish()
 }

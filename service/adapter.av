@@ -263,14 +263,45 @@ pub fn cmp_any(a: AnyData, b: AnyData): Int {
   }
 }
 
+fn order_comparable(a: AnyData, b: AnyData): Bool {
+  wa = type_weight(a)
+  wb = type_weight(b)
+  if wa == 0 || wb == 0 {
+    return false
+  }
+  if wa == wb {
+    return true
+  }
+  if wa == 3 && wb == 4 {
+    switch a {
+      case sa: String {
+        if _ = time.Time.parse_iso(sa) {
+          return true
+        }
+      }
+      else { }
+    }
+  } else if wa == 4 && wb == 3 {
+    switch b {
+      case sb: String {
+        if _ = time.Time.parse_iso(sb) {
+          return true
+        }
+      }
+      else { }
+    }
+  }
+  false
+}
+
 fn scalar_matches(actual: AnyData, cond: TypedCondition): Bool {
   switch cond.op {
     case eq { cmp_any(actual, cond.val) == 0 }
     case ne { cmp_any(actual, cond.val) != 0 }
-    case gt { cmp_any(actual, cond.val) > 0 }
-    case gte { cmp_any(actual, cond.val) >= 0 }
-    case lt { cmp_any(actual, cond.val) < 0 }
-    case lte { cmp_any(actual, cond.val) <= 0 }
+    case gt { order_comparable(actual, cond.val) && cmp_any(actual, cond.val) > 0 }
+    case gte { order_comparable(actual, cond.val) && cmp_any(actual, cond.val) >= 0 }
+    case lt { order_comparable(actual, cond.val) && cmp_any(actual, cond.val) < 0 }
+    case lte { order_comparable(actual, cond.val) && cmp_any(actual, cond.val) <= 0 }
     case in_op {
       switch cond.val {
         case arr: Array(AnyData) {
