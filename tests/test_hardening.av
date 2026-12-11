@@ -1259,5 +1259,54 @@ pub fn main {
     nil
   })
 
+  // 34. Forwarded IP port suffix validation across X-Forwarded-For, Forwarded, and X-Real-IP
+  t.test("resolve_remote_ip validates stripped port suffixes on IPv4 and bracketed IPv6", () {
+    peer = "203.0.113.9"
+    bad_vals = [
+      "10.0.0.1:notaport",
+      "10.0.0.1:0",
+      "10.0.0.1:65536",
+      "10.0.0.1:",
+      "10.0.0.1:+80",
+      "10.0.0.1:-80",
+      "10.0.0.1:080",
+      "[::1]garbage",
+      "[::1]:notaport",
+      "[::1]:0",
+      "[::1]:65536",
+      "[::1]:",
+      "[::1]:+443",
+      "[::1]:99999999999999999999"
+    ]
+    for bad in bad_vals {
+      h_xff = HeadersView.new(["x-forwarded-for": bad])
+      t.check(resolve_remote_ip(peer, h_xff, :all, []) == peer, "X-Forwarded-For rejects invalid suffix ${bad}")
+
+      h_fwd = HeadersView.new(["forwarded": "for=\"${bad}\""])
+      t.check(resolve_remote_ip(peer, h_fwd, :all, []) == peer, "Forwarded rejects invalid suffix ${bad}")
+
+      h_xri = HeadersView.new(["x-real-ip": bad])
+      t.check(resolve_remote_ip(peer, h_xri, :all, []) == peer, "X-Real-IP rejects invalid suffix ${bad}")
+    }
+
+    good_cases = [
+      ("10.0.0.1:8080", "10.0.0.1"),
+      ("[::1]:443", "::1"),
+      ("[::1]", "::1")
+    ]
+    for gc in good_cases {
+      (raw, expected) = gc
+      h_xff = HeadersView.new(["x-forwarded-for": raw])
+      t.check(resolve_remote_ip(peer, h_xff, :all, []) == expected, "X-Forwarded-For accepts valid ${raw}")
+
+      h_fwd = HeadersView.new(["forwarded": "for=\"${raw}\""])
+      t.check(resolve_remote_ip(peer, h_fwd, :all, []) == expected, "Forwarded accepts valid ${raw}")
+
+      h_xri = HeadersView.new(["x-real-ip": raw])
+      t.check(resolve_remote_ip(peer, h_xri, :all, []) == expected, "X-Real-IP accepts valid ${raw}")
+    }
+    nil
+  })
+
   t.finish()
 }

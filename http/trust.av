@@ -176,6 +176,15 @@ fn is_trusted(ip_str: String, cidrs: Array(IpCidr)): Bool {
   false
 }
 
+fn parse_strict_port(s: String): Int? {
+  if p = parse_strict_uint(s, 65535) {
+    if p >= 1 {
+      return p
+    }
+  }
+  nil
+}
+
 fn strip_forwarded_ip(raw: String): String {
   s = raw.strip()
   if s.size >= 2 && s[0] == 34 && s[s.size - 1] == 34 {
@@ -185,9 +194,19 @@ fn strip_forwarded_ip(raw: String): String {
     // [ipv6] or [ipv6]:port
     for i in 1..s.size {
       if s[i] == 93 {
-        return s[1..i]
+        suffix = s[(i + 1)..]
+        if suffix.size == 0 {
+          return s[1..i]
+        }
+        if suffix.size >= 2 && suffix[0] == 58 {
+          if _ = parse_strict_port(suffix[1..]) {
+            return s[1..i]
+          }
+        }
+        return ""
       }
     }
+    return ""
   }
   // IPv4 with optional :port
   if !s.contains("::") {
@@ -200,7 +219,10 @@ fn strip_forwarded_ip(raw: String): String {
       }
     }
     if count == 1 && colon > 0 {
-      return s[..colon]
+      if _ = parse_strict_port(s[(colon + 1)..]) {
+        return s[..colon]
+      }
+      return ""
     }
   }
   s
