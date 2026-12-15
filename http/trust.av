@@ -230,10 +230,17 @@ fn strip_forwarded_ip(raw: String): String {
 
 fn extract_forwarded_ips(hdr: String): Array(String) {
   out: Array(String) = []
-  if hdr.size > 2048 {
-    return out
+  src = if hdr.size > 2048 {
+    tail = hdr[(hdr.size - 2048)..]
+    if comma = tail.index_of(",") {
+      tail[(comma + 1)..]
+    } else {
+      return out
+    }
+  } else {
+    hdr
   }
-  for entry in hdr.split(",") {
+  for entry in src.split(",") {
     matched = false
     for part in entry.split(";") {
       trimmed = part.strip()

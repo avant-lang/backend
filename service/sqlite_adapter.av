@@ -33,12 +33,12 @@ fn open_table_db(db_path: String, table: String): sqlite.Db | ServiceError {
   if !valid_sql_ident(table) {
     return ServiceError.bad_request("invalid sqlite table identifier: ${table}")
   }
-  db = if d = sqlite.open(db_path) { d } else e { return ServiceError.internal("sqlite open: ${e.message()}") }
+  db = if d = sqlite.open(db_path) { d } else _ { return ServiceError.internal("Internal database error") }
   _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
   switch db.exec("CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL)") {
     case e: sqlite.SqliteError {
       _ = db.close()
-      return ServiceError.internal("sqlite init: ${e.message()}")
+      return ServiceError.internal("Internal database error")
     }
     else { }
   }
@@ -104,6 +104,9 @@ struct SqliteOpResult {
 }
 
 fn sqlite_err(r: SqliteOpResult): ServiceError {
+  if r.err_status >= 500 {
+    return ServiceError.internal("Internal database error")
+  }
   if r.err_field.size > 0 {
     d: Record = [r.err_field: "already exists"]
     return ServiceError { status: r.err_status, msg: r.err_msg, details: d }
@@ -164,11 +167,11 @@ pub const class SqliteAdapter {
     filters = q.typed_filters(self.schema_opt)?
     db = open_table_db(self.db_path, self.table)?
     defer db.close()
-    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else e { return ServiceError.internal(e.message()) }
+    stmt = if s = db.prepare("SELECT id, doc FROM ${self.table}") { s } else _ { return ServiceError.internal("Internal database error") }
     defer stmt.close()
     matched: Array(Record) = []
     while true {
-      has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
+      has_row = if b = stmt.step() { b } else _ { return ServiceError.internal("Internal database error") }
       if !has_row { break }
       rid = "${stmt.col_int(0)}"
       rec = if r = json_codec.decode_record(stmt.col_text(1)) { r } else _ { return ServiceError.internal("failed to decode stored record") }
@@ -204,10 +207,10 @@ pub const class SqliteAdapter {
     id_num = parse_canonical_id(id_str) ?? return nil
     db = open_table_db(self.db_path, self.table)?
     defer db.close()
-    stmt = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else e { return ServiceError.internal(e.message()) }
+    stmt = if s = db.prepare("SELECT doc FROM ${self.table} WHERE id = ?1") { s } else _ { return ServiceError.internal("Internal database error") }
     defer stmt.close()
     _ = stmt.bind_int(1, id_num)
-    has_row = if b = stmt.step() { b } else e { return ServiceError.internal(e.message()) }
+    has_row = if b = stmt.step() { b } else _ { return ServiceError.internal("Internal database error") }
     if !has_row { return nil }
     if rec = json_codec.decode_record(stmt.col_text(0)) {
       rec["id"] = id_str
@@ -268,7 +271,7 @@ pub const class SqliteAdapter {
       return sqlite_err(res)
     }
     if res.row_id <= 0 {
-      return ServiceError.internal("sqlite insert failed")
+      return ServiceError.internal("Internal database error")
     }
     out = if r = json_codec.decode_record(raw_json) { r } else _ { return ServiceError.internal("failed to decode created record") }
     out["id"] = "${res.row_id}"
@@ -463,7 +466,7 @@ pub const class SqliteAdapter {
       if _ = stmt.step() { } else _ { return -500 }
       db.changes()
     }
-    if rc == -500 { return ServiceError.internal("sqlite delete failed") }
+    if rc == -500 { return ServiceError.internal("Internal database error") }
     if rc <= 0 { return ServiceError.not_found() }
     return
   }

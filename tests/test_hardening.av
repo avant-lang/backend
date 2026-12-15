@@ -1308,5 +1308,50 @@ pub fn main {
     nil
   })
 
+  t.test("oversized Forwarded header still resolves rightmost client hop", () {
+    peer = "10.0.0.1"
+    if c = parse_cidr("10.0.0.1/32") {
+      padded = "for=1.2.3.4;p=" + "a".repeat(2100) + ", for=198.51.100.7"
+      h_big = HeadersView.new(["forwarded": padded])
+      t.check(resolve_remote_ip(peer, h_big, :list, [c]) == "198.51.100.7", "oversized Forwarded preserves rightmost proxy-appended client IP")
+    } else {
+      t.check(false, "parse_cidr failed")
+    }
+    nil
+  })
+
+  t.test("SqliteAdapter internal 500 errors do not leak raw sqlite messages", () {
+    leak_db = "/tmp/avant_alumna_hardening_leak.db"
+    _ = fs.delete(leak_db)
+    _ = fs.delete("${leak_db}-wal")
+    _ = fs.delete("${leak_db}-shm")
+    if ad = SqliteAdapter.create_new(leak_db, "leak_items") {
+      if db = sqlite.open(leak_db) {
+        _ = db.exec("DROP TABLE leak_items; CREATE TABLE leak_items (other INTEGER);")
+        _ = db.close()
+      } else _ {
+        t.check(false, "failed to open leak_db")
+      }
+      switch ad.get(build_ctx("/leak_items", :get, id: "1")) {
+        case e: ServiceError {
+          t.check(e.status == 500, "SqliteAdapter.get returns 500")
+          t.check(!e.message().contains("no such column") && !e.message().contains("no such table") && !e.message().contains("sqlite"), "SqliteAdapter 500 does not leak raw sqlite internal error: ${e.message()}")
+        }
+        else { t.check(false, "SqliteAdapter.get on broken table must fail") }
+      }
+      if _ = ad.create(build_ctx("/leak_items", :create, data: ["name": "x"])) {
+        t.check(false, "SqliteAdapter.create on broken table must fail")
+      } else e {
+        t.check(e.status == 500 && !e.message().contains("no such column") && !e.message().contains("sqlite"), "SqliteAdapter.create 500 does not leak raw sqlite internal error: ${e.message()}")
+      }
+    } else e {
+      t.check(false, e.message())
+    }
+    _ = fs.delete(leak_db)
+    _ = fs.delete("${leak_db}-wal")
+    _ = fs.delete("${leak_db}-shm")
+    nil
+  })
+
   t.finish()
 }
