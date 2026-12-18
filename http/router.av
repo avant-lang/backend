@@ -143,20 +143,23 @@ pub fn write_error_response(err: ServiceError, out_kind: SerializerKind): http.R
   if det = err.details {
     body_rec["details"] = det
   }
-  bs = if b = encode_record_for(out_kind, body_rec) { b } else _ { "{\"error\":\"Internal server error\"}".bytes }
-  http.Response.bytes(bs, err.status).header("Content-Type", out_kind.content_type())
+  if bs = encode_record_for(out_kind, body_rec) {
+    http.Response.bytes(bs, err.status).header("Content-Type", out_kind.content_type())
+  } else _ {
+    http.Response.bytes("{\"error\":\"Internal server error\"}".bytes, err.status).header("Content-Type", "application/json")
+  }
 }
 
 pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response {
   resp = if loc = ctx.http.location {
     st = ctx.http.status ?? 302
-    http.Response.text("", st).header("Content-Type", "").header("Location", loc)
+    http.Response.empty(st).header("Location", loc)
   } else if err = ctx.error {
     write_error_response(err, out_kind)
   } else {
     st = ctx.http.status ?? default_status_for(ctx.method)
     if st == 204 || st == 304 {
-      http.Response.text("", st).header("Content-Type", "")
+      http.Response.empty(st)
     } else {
       bs_res: Bytes | CodecError = switch ctx.result.kind {
         case record { encode_record_for(out_kind, ctx.result.rec) }
@@ -233,6 +236,8 @@ pub fn resolve_route_path(raw_path: String, has_service: fn(String): Bool): Reso
     if (has_service)(base) {
       return ResolvedRoute { service_path: base, resource_id: rid }
     }
+  } else if last_slash == -1 && p.size > 1 && (has_service)("/") {
+    return ResolvedRoute { service_path: "/", resource_id: p[1..] }
   }
   nil
 }

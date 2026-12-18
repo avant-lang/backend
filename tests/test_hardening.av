@@ -930,7 +930,7 @@ pub fn main {
 
   // 29. MessagePack rejects trailing bytes
   t.test("msgpack decode_any and decode_record reject trailing bytes", () {
-    valid_map = msgpack.encode_record(["a": 1])
+    valid_map = if b = msgpack.encode_record(["a": 1]) { b } else _ { "".bytes }
     buf = Buf.new()
     buf.push_bytes(valid_map)
     buf.push_byte(0) // trailing fixint 0

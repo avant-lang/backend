@@ -8,7 +8,7 @@ import http.connections { PushSocket }
 import rule.engine { Rule }
 import schema.schema { Schema, ServiceMethod }
 import service.adapter { ServicePort }
-import service.context { HeadersView, ParamsView, RuleContext }
+import service.context { HeadersView, ParamsView, RuleContext, ascii_lower }
 import service.error { ServiceError }
 import std.http
 import std.sync
@@ -50,7 +50,31 @@ pub class AppClient {
   }
 
   pub fn set_header(name: String, value: String) {
-    self.default_headers.push(http.Header { name: name, value: value })
+    low = ascii_lower(name)
+    next: Array(http.Header) = []
+    for h in self.default_headers {
+      if ascii_lower(h.name) != low {
+        next.push(h)
+      }
+    }
+    next.push(http.Header { name: name, value: value })
+    self.default_headers = next
+  }
+
+  fn with_json_headers(headers: Array(http.Header)): Array(http.Header) {
+    has_ct = false
+    for h in self.default_headers {
+      if ascii_lower(h.name) == "content-type" { has_ct = true }
+    }
+    for h in headers {
+      if ascii_lower(h.name) == "content-type" { has_ct = true }
+    }
+    if has_ct {
+      return headers
+    }
+    out: Array(http.Header) = [http.Header { name: "Content-Type", value: "application/json" }]
+    for x in headers { out.push(x) }
+    out
   }
 
   pub fn request(method: String, path: String, body: Bytes = "".bytes, headers: Array(http.Header) = []): AppResponse {
@@ -67,23 +91,17 @@ pub class AppClient {
 
   pub fn post(path: String, data: Record, headers: Array(http.Header) = []): AppResponse {
     body = if s = json_codec.encode_record(data) { s.bytes } else _ { "{}".bytes }
-    h: Array(http.Header) = [http.Header { name: "Content-Type", value: "application/json" }]
-    for x in headers { h.push(x) }
-    self.request("POST", path, body: body, headers: h)
+    self.request("POST", path, body: body, headers: self.with_json_headers(headers))
   }
 
   pub fn put(path: String, data: Record, headers: Array(http.Header) = []): AppResponse {
     body = if s = json_codec.encode_record(data) { s.bytes } else _ { "{}".bytes }
-    h: Array(http.Header) = [http.Header { name: "Content-Type", value: "application/json" }]
-    for x in headers { h.push(x) }
-    self.request("PUT", path, body: body, headers: h)
+    self.request("PUT", path, body: body, headers: self.with_json_headers(headers))
   }
 
   pub fn patch(path: String, data: Record, headers: Array(http.Header) = []): AppResponse {
     body = if s = json_codec.encode_record(data) { s.bytes } else _ { "{}".bytes }
-    h: Array(http.Header) = [http.Header { name: "Content-Type", value: "application/json" }]
-    for x in headers { h.push(x) }
-    self.request("PATCH", path, body: body, headers: h)
+    self.request("PATCH", path, body: body, headers: self.with_json_headers(headers))
   }
 
   pub fn delete(path: String, headers: Array(http.Header) = []): AppResponse {
@@ -116,10 +134,18 @@ pub class SocketClient {
     self.target.ws_process_text(self.ws_id, text)
   }
 
-  pub fn call(method: ServiceMethod, path: String, id: Int = 1, resource_id: String? = nil, data: Record? = nil): Record | ServiceError {
+  pub fn call(
+    method: ServiceMethod,
+    path: String,
+    id: Int = 1,
+    resource_id: String? = nil,
+    data: Record? = nil,
+    params: Record? = nil
+  ): Record | ServiceError {
     frame: Record = ["id": id, "method": method.to_s(), "path": path]
     if rid = resource_id { frame["resource_id"] = rid }
     if d = data { frame["data"] = d }
+    if p = params { frame["params"] = p }
     raw = if s = json_codec.encode_record(frame) { s } else _ { "{}" }
     reply = self.send_raw(raw)
     if r = json_codec.decode_record(reply) {
@@ -131,6 +157,28 @@ pub class SocketClient {
 
   pub fn pushed_count: Int {
     self.inbox.with (arr): Int { arr.size }
+  }
+
+  pub fn pushed: Array(String) {
+    self.inbox.with (arr): Array(String) {
+      out: Array(String) = []
+      for s in arr { out.push(s) }
+      out
+    }
+  }
+
+  pub fn pop_pushed: String? {
+    self.inbox.with (arr): String? {
+      if arr.size == 0 {
+        return nil
+      }
+      first = arr[0]
+      rest: Array(String) = []
+      for i in 1..arr.size { rest.push(arr[i]) }
+      arr.clear()
+      for s in rest { arr.push(s) }
+      first
+    }
   }
 
   pub fn close {
@@ -163,10 +211,10 @@ pub fn run_rule(rule: Rule, ctx: RuleContext): RuleRunResult {
 // $select, $unset, unique constraints, 404/422 errors, and concurrent stress.
 pub fn run_adapter_suite(t: testing.Test, name: String, factory: fn(Schema): ServicePort) {
   sc = Schema.builder()
-  .str("email", format: :email, unique: true)
-  .int("age")
-  .str("role", required: false)
-  .build()
+    .str("email", format: :email, unique: true)
+    .int("age")
+    .str("role", required: false)
+    .build()
   port = (factory)(sc)
 
   // 1. Create + Get

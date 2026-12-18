@@ -183,7 +183,7 @@ fn main {
       "arr": [1, "two", [3]],
       "sub": ["x": 9],
     ]
-    bs = msgpack.encode_record(rec)
+    bs = if b = msgpack.encode_record(rec) { b } else _ { "".bytes }
     if dec = msgpack.decode_record(bs) {
       t.check((dig_bool(dec, "t") ?? false) == true, "mp bool true")
       t.check((dig_bool(dec, "f") ?? true) == false, "mp bool false")
@@ -210,7 +210,7 @@ fn main {
     }
 
     mp_recs: Array(Record) = [["a": 1], ["a": 2]]
-    list_bs = msgpack.encode_records(mp_recs)
+    list_bs = if b = msgpack.encode_records(mp_recs) { b } else _ { "".bytes }
     switch msgpack.decode_any(list_bs) {
       case arr: Array(AnyData) { t.check(arr.size == 2, "mp encode_records") }
       else { t.check(false, "mp expected array") }
@@ -221,7 +221,8 @@ fn main {
       case e: json_codec.CodecError { t.check(e.message().contains("EOF"), "mp eof") }
       else { t.check(false, "eof") }
     }
-    if _ = msgpack.decode_record(msgpack.encode_any(123)) { t.check(false, "non-map") } else e { t.check(e.message().contains("map"), "mp non-map") }
+    enc_123 = if b = msgpack.encode_any(123) { b } else _ { "".bytes }
+    if _ = msgpack.decode_record(enc_123) { t.check(false, "non-map") } else e { t.check(e.message().contains("map"), "mp non-map") }
     oom = Buf.new()
     oom.push_byte(0xdd)
     oom.push_byte(0x00)
@@ -251,23 +252,23 @@ fn main {
     slug_fmt = CustomFormat.new("slug", (s: String): Bool { !s.contains(" ") }, "must not contain spaces")
 
     user_schema = Schema.builder()
-    .str("email", format: :email, unique: true, indexed: true)
-    .str("slug", required: false, custom_format: slug_fmt, min_length: 2, max_length: 12)
-    .int("age", required: false, nullable: true)
-    .float("score", required: false)
-    .bool("active", default_fn: () { true })
-    .time("created_at", read_only: true, required: false)
-    .bytes("raw", required: false)
-    .any("meta", required: false)
-    .hash("billing", (sub) {
-      sub.str("plan", min_length: 1, unique: true)
-    }, required: false)
-    .array_of("tags", :str, required: false, min_length: 1, max_length: 3)
-    .array_schema("members", (sub) {
-      sub.str("email", format: :email)
-    }, required: false)
-    .index(["email", "active"], unique: true)
-    .build()
+      .str("email", format: :email, unique: true, indexed: true)
+      .str("slug", required: false, custom_format: slug_fmt, min_length: 2, max_length: 12)
+      .int("age", required: false, nullable: true)
+      .float("score", required: false)
+      .bool("active", default_fn: () { true })
+      .time("created_at", read_only: true, required: false)
+      .bytes("raw", required: false)
+      .any("meta", required: false)
+      .hash("billing", (sub) {
+        sub.str("plan", min_length: 1, unique: true)
+      }, required: false)
+      .array_of("tags", :str, required: false, min_length: 1, max_length: 3)
+      .array_schema("members", (sub) {
+        sub.str("email", format: :email)
+      }, required: false)
+      .index(["email", "active"], unique: true)
+      .build()
 
     t.check(user_schema.unique_fields.size == 2, "precomputed unique_fields (email + billing.plan)")
     t.check(user_schema.indexed_fields.size == 1, "precomputed indexed_fields")

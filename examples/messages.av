@@ -7,19 +7,19 @@ import std.http
 
 pub fn main {
   msg_schema = Schema.builder()
-  .str("text", min_length: 1, max_length: 280)
-  .str("author", required: false, default_fn: (): AnyData { "anonymous" })
-  .build()
+    .str("text", min_length: 1, max_length: 280)
+    .str("author", required: false, default_fn: (): AnyData { "anonymous" })
+    .build()
 
   my_app = App.builder()
-  .before(builtin.cors(origins: ["*"]), on: :all)
-  .before(builtin.cors(origins: ["*"]), on: :options)
-  .use_memory("/messages", schema: msg_schema, setup: (sb: ServiceBuilder) {
-    sb.before(builtin.validate(msg_schema), on: :write)
-    sb.before(builtin.timestamp(["updated_at"]), on: :write)
-    sb.before(builtin.timestamp(["created_at"]), on: :create)
-  })
-  .build()
+    .before(builtin.cors(origins: ["*"]), on: :all)
+    .before(builtin.cors(origins: ["*"]), on: :options)
+    .use_memory("/messages", schema: msg_schema, setup: (sb: ServiceBuilder) {
+      sb.before(builtin.validate(msg_schema), on: :write)
+      sb.before(builtin.timestamp(["updated_at"]), on: :write)
+      sb.before(builtin.timestamp(["created_at"]), on: :create)
+    })
+    .build()
 
   if srv = http.listen(3000, host: "127.0.0.1") {
     _ = my_app.mount_server(srv)

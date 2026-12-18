@@ -150,12 +150,18 @@ pub fn logger(sink: fn(String)): Rule {
     tenths = elapsed_us / 100
     whole = tenths / 10
     frac = tenths % 10
-    status = if st = ctx.http.status {
-      st
+    status = if _ = ctx.http.location {
+      ctx.http.status ?? 302
     } else if err = ctx.error {
       err.status
+    } else if st = ctx.http.status {
+      st
     } else {
-      200
+      switch ctx.method {
+        case create { 201 }
+        case remove { 204 }
+        else { 200 }
+      }
     }
     full_path = if id = ctx.id { "${ctx.path}/${id}" } else { ctx.path }
     remote = sanitize_log_field(ctx.remote_ip)
@@ -400,6 +406,8 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
                 } else _ {
                   _ = port.delete(gk)
                 }
+              } else {
+                _ = port.delete(gk)
               }
             }
             case nil { }
@@ -427,6 +435,8 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
               } else _ {
                 _ = port.delete(fk)
               }
+            } else {
+              _ = port.delete(fk)
             }
           }
           case nil { }
@@ -435,7 +445,10 @@ pub fn cache(port: CachePort, ttl_ms: Int, skip_providers: Array(String) = ["int
       return nil
     }
 
-    // After phase
+    // After phase only (never cache or invalidate on error / after_commit)
+    if ctx.phase != :after {
+      return nil
+    }
     if ctx.method.is_mutate() {
       switch port.incr(cache_fgen_key(ctx.path)) {
         case StoreError { return ServiceError.internal("cache store error") }
@@ -824,15 +837,19 @@ pub const class Session {
       nil
     }
     old_sid = stored_sid ?? (cookie_value(ctx.headers.get("cookie") ?? "", self.cookie_name) ?? "")
-    if old_sid.size > 0 {
+    // Clear in-request session state before start so a failed rotate never leaves
+    // stale session data in ctx.store, while keeping old_sid in the backing store
+    // until the new session is persisted.
+    ctx.store.delete(self.store_key)
+    ctx.store.delete("alumna.sid")
+    new_sid = self.start(ctx, data, ttl_sec)?
+    if old_sid.size > 0 && old_sid != new_sid {
       switch (self.store.delete_fn)(old_sid) {
         case StoreError { return ServiceError.internal("session store error") }
         else { }
       }
     }
-    ctx.store.delete(self.store_key)
-    ctx.store.delete("alumna.sid")
-    self.start(ctx, data, ttl_sec)
+    new_sid
   }
 }
 

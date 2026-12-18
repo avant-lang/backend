@@ -260,7 +260,7 @@ users_port = if sa = SqliteAdapter.create_new("app.db", "users", schema: user_sc
 
 ### Writing a Custom Adapter
 
-Implement the `ServiceAdapter` interface (or wrap any `const class` directly in a `ServicePort`) and pass the `ServicePort` to `use_service`. `ServicePort` is closure-erased and `const`, so your adapter must be safe to invoke concurrently.
+Wrap any `const class` in a `ServicePort` and pass it to `use_service`. `ServicePort` is closure-erased and `const`, so your adapter must be safe to invoke concurrently.
 
 ```avant
 import core.types { Record, empty_record }
@@ -916,7 +916,7 @@ reply = ws.call(:create, "/posts", data: ["title": "Hi"])
 ws.close()
 ```
 
-`SocketClient` exposes `send_raw`, `call` (taking `method`, `path`, `id`, `resource_id`, `data`), `pushed_count()`, and `close()`. For query parameters over WebSocket in tests, pass a raw JSON frame to `send_raw`.
+`SocketClient` exposes `send_raw`, `call` (taking `method`, `path`, `id`, `resource_id`, `data`, `params`), `pushed_count()`, `pushed()`, `pop_pushed()`, and `close()`.
 
 ### Testing Adapters
 

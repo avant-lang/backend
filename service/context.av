@@ -121,7 +121,12 @@ pub class HeadersView {
   base: Hash(String, String)
   overlay: Hash(String, String)? = nil
 
-  pub fn initialize(self.base) {
+  pub fn initialize(raw: Hash(String, String)) {
+    norm = Hash(String, String).new()
+    for k, v in raw {
+      norm[ascii_lower(k)] = v
+    }
+    self.base = norm
   }
 
   pub fn self.empty: HeadersView {
@@ -364,6 +369,9 @@ pub class RuleContext {
     if disp = self.dispatcher {
       child_store = empty_record()
       for k in self.store.keys() {
+        if k == "alumna.t0" || k == "alumna.cache.hit" || k == "alumna.cache.fgen" {
+          continue
+        }
         if v = self.store.get(k) {
           child_store[k] = v
         } else {

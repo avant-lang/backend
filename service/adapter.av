@@ -1,5 +1,4 @@
-// ServiceAdapter interface, closure-erased `const class ServicePort`,
-// and thread-safe in-memory `MemoryAdapter`.
+// Closure-erased `const class ServicePort` and thread-safe in-memory `MemoryAdapter`.
 
 import core.msgpack
 import core.types { AnyData, Record, clone_record, dig, empty_record }
@@ -9,17 +8,6 @@ import service.error { ServiceError }
 import service.query { QueryOp, SortKey, TypedCondition }
 import std.sync
 import std.time
-
-pub interface ServiceAdapter {
-  fn schema: Schema?
-  fn find(ctx: RuleContext): Array(Record) | ServiceError
-  fn get(ctx: RuleContext): Record? | ServiceError
-  fn create(ctx: RuleContext): Record | ServiceError
-  fn update(ctx: RuleContext): Record | ServiceError
-  fn patch(ctx: RuleContext): Record | ServiceError
-  fn remove(ctx: RuleContext): Void | ServiceError
-  fn create_indexes: Void | ServiceError
-}
 
 pub const class ServicePort {
   pub schema: Schema?
@@ -629,7 +617,9 @@ pub const class MemoryAdapter {
   }
 
   pub fn create(ctx: RuleContext): Record | ServiceError {
-    raw_in = msgpack.encode_record(ctx.data)
+    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
     res = self.state.with (st): MemOpResult {
       cand = if r = msgpack.decode_record(raw_in) {
         r
@@ -645,7 +635,9 @@ pub const class MemoryAdapter {
       }
       id = "${st.next_id}"
       cand["id"] = id
-      enc = msgpack.encode_record(cand)
+      enc = if b = msgpack.encode_record(cand) { b } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
       if _ = msgpack.decode_record(enc) { } else e {
         return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
       }
@@ -665,7 +657,9 @@ pub const class MemoryAdapter {
 
   pub fn update(ctx: RuleContext): Record | ServiceError {
     id = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    raw_in = msgpack.encode_record(ctx.data)
+    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
     res = self.state.with (st): MemOpResult {
       if !st.store.has(id) {
         return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
@@ -683,7 +677,9 @@ pub const class MemoryAdapter {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
       cand["id"] = id
-      enc = msgpack.encode_record(cand)
+      enc = if b = msgpack.encode_record(cand) { b } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
       if _ = msgpack.decode_record(enc) { } else e {
         return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
       }
@@ -702,7 +698,9 @@ pub const class MemoryAdapter {
 
   pub fn patch(ctx: RuleContext): Record | ServiceError {
     id = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    raw_delta = msgpack.encode_record(ctx.data)
+    raw_delta = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
     res = self.state.with (st): MemOpResult {
       if existing_bs = st.store.get(id) {
         merged = if r = msgpack.decode_record(existing_bs) {
@@ -738,7 +736,9 @@ pub const class MemoryAdapter {
           }
         }
         merged["id"] = id
-        enc = msgpack.encode_record(merged)
+        enc = if b = msgpack.encode_record(merged) { b } else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+        }
         if _ = msgpack.decode_record(enc) { } else e {
           return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
         }

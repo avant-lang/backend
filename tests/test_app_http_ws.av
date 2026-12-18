@@ -64,12 +64,12 @@ fn main {
 
   t.test("In-process HTTP dispatch: JSON & MessagePack, CORS, inter-service ctx.call, errors", () {
     msg_schema = Schema.builder()
-    .str("text", min_length: 1)
-    .time("created_at", required: false)
-    .build()
+      .str("text", min_length: 1)
+      .time("created_at", required: false)
+      .build()
     audit_schema = Schema.builder()
-    .str("action")
-    .build()
+      .str("action")
+      .build()
 
     b = App.builder()
     cors_scopes: Array(MethodScope) = [:all, :options]
@@ -112,7 +112,7 @@ fn main {
 
     // 4. Content negotiation: MessagePack in & MessagePack out
     mp_rec: Record = ["text": "binary hello"]
-    mp_body = msgpack.encode_record(mp_rec)
+    mp_body = if enc = msgpack.encode_record(mp_rec) { enc } else _ { "".bytes }
     mp_req = http.Request.build(
       "POST",
       "/messages",

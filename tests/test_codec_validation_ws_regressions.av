@@ -1,0 +1,331 @@
+// Regression tests for codec symmetry, schema coercion/validation,
+// router/trust edge cases, rule invariants, WebSocket framing, and toolkit helpers.
+
+import app { App, ServiceBuilder }
+import core.json_codec { CodecError }
+import core.msgpack
+import core.types { AnyData, Record, dig_bytes, dig_int, dig_str, dig_time, empty_record }
+import http.router { resolve_route_path, write_error_response, write_response }
+import http.trust { TrustMode, parse_cidr, resolve_remote_ip }
+import rule.builtin
+import schema.schema { Schema }
+import service.adapter { ServicePort }
+import service.context { HeadersView, ParamsView, RuleContext }
+import service.error { ServiceError }
+import service.query { Query }
+import std.http
+import std.sync
+import std.testing
+import std.time
+import store.cache { MemoryCache }
+import store.error { StoreError }
+import testing.toolkit { AppClient, SocketClient, build_ctx }
+
+fn main {
+  t = testing.Test.new()
+
+  // 1. MessagePack encode rejects non-finite floats (NaN, +Inf, -Inf)
+  t.test("msgpack encode rejects NaN and Inf", () {
+    nan = 0.0 / 0.0
+    pinf = 1.0 / 0.0
+    ninf = -1.0 / 0.0
+    t.check(if _ = msgpack.encode_any(nan) { false } else _ { true }, "encode_any rejects NaN")
+    t.check(if _ = msgpack.encode_record(["x": pinf]) { false } else _ { true }, "encode_record rejects +Inf")
+    t.check(if _ = msgpack.encode_records([["x": ninf]]) { false } else _ { true }, "encode_records rejects -Inf")
+    nil
+  })
+
+  // 2. HeadersView.new normalizes mixed-case keys
+  t.test("HeadersView.new normalizes mixed-case keys", () {
+    hv = HeadersView.new(["Authorization": "Bearer tok", "X-Custom-Id": "42"])
+    t.check((hv.get("authorization") ?? "") == "Bearer tok", "mixed-case Authorization found via lowercase")
+    t.check((hv.get("X-CUSTOM-ID") ?? "") == "42", "mixed-case X-Custom-Id found via uppercase")
+    nil
+  })
+
+  // 3. Router: root-mounted service /:id, msgpack fallback Content-Type, empty Content-Type on 204/302
+  t.test("router root /:id, error fallback Content-Type, and 204/302 empty Content-Type", () {
+    rr = resolve_route_path("/42", (p: String): Bool { p == "/" })
+    if r = rr {
+      t.check(r.service_path == "/" && (r.resource_id ?? "") == "42", "root-mounted /:id resolves")
+    } else {
+      t.check(false, "root-mounted /:id failed to resolve")
+    }
+
+    // Error details containing NaN forces fallback JSON even when out_kind is :msgpack
+    bad_det: Record = ["v": 0.0 / 0.0]
+    err_resp = write_error_response(ServiceError { status: 500, msg: "boom", details: bad_det }, :msgpack)
+    t.check((err_resp.headers().get("Content-Type") ?? "") == "application/json", "msgpack error fallback uses application/json")
+
+    // 204 and 302 must not emit empty Content-Type header
+    ctx_204 = build_ctx("/x", :remove, id: "1")
+    r204 = write_response(ctx_204, :json)
+    t.check(r204.status == 204 && !r204.headers().has("Content-Type"), "204 omits Content-Type header")
+
+    ctx_302 = build_ctx("/x", :get, id: "1")
+    ctx_302.http.location = "/other"
+    r302 = write_response(ctx_302, :json)
+    t.check(r302.status == 302 && !r302.headers().has("Content-Type"), "302 redirect omits Content-Type header")
+    nil
+  })
+
+  // 4. X-Forwarded-For oversized header preserves rightmost proxy-appended IP
+  t.test("X-Forwarded-For caps oversized header at rightmost 2048 bytes", () {
+    pad = Buf.new(2500)
+    for i in 0..220 {
+      _ = i
+      pad.push_str("198.51.100.1, ")
+    }
+    pad.push_str("203.0.113.77, 10.0.0.2")
+    hv = HeadersView.new(["x-forwarded-for": pad.to_s()])
+    cidrs = [parse_cidr("10.0.0.0/8") ?? panic("cidr")]
+    ip = resolve_remote_ip("10.0.0.1", hv, :list, cidrs)
+    t.check(ip == "203.0.113.77", "oversized X-Forwarded-For preserves rightmost client IP")
+    nil
+  })
+
+  // 5. Query: invalid $sort direction returns 400; fingerprint is order-invariant within a field
+  t.test("Query rejects invalid $sort direction and sorts per-field conditions in fingerprint", () {
+    q_bad = Query.parse([("$sort", "age:sideways")])
+    t.check(if err = q_bad.parse_error { err.status == 400 } else { false }, "invalid $sort direction sets 400 parse_error")
+    q_first = Query.parse([("$limit", "bad"), ("$sort", "age:sideways")])
+    t.check(if err = q_first.parse_error { err.msg.contains("$limit") } else { false }, "invalid $sort preserves earlier parse_error")
+
+    q1 = Query.parse([("age[$gt]", "10"), ("age[$lt]", "20")])
+    q2 = Query.parse([("age[$lt]", "20"), ("age[$gt]", "10")])
+    t.check(q1.fingerprint() == q2.fingerprint(), "Query.fingerprint is invariant to condition order")
+    nil
+  })
+
+  // 6. Schema: ISO-8601 time coercion, int-array bytes coercion, $unset with required_on, UTF-8 char length
+  t.test("Schema coerces time/bytes, respects required_on for $unset, and counts UTF-8 chars", () {
+    sc = Schema.builder()
+      .time("at")
+      .bytes("raw")
+      .str("title", required: true, required_on: [:create], max_length: 3)
+      .str("owner", required: false, required_on: [:create, :update])
+      .build()
+
+    // Create with ISO-8601 string, int array for bytes, and 3-char / 6-byte UTF-8 string
+    rec: Record = [
+      "at": "2026-01-15T10:30:00Z",
+      "raw": [65, 66, 67],
+      "title": "ééé",
+      "owner": "alice",
+    ]
+    errs = sc.validate(rec, :create)
+    t.check(errs.size == 0, "valid coerced time/bytes and UTF-8 char length pass")
+    t.check(if _ = dig_time(rec, "at") { true } else { false }, "ISO string coerced to time.Time")
+    if bs = dig_bytes(rec, "raw") {
+      t.check(bs.size == 3 && bs[0] == 65 && bs[2] == 67, "int array coerced to Bytes")
+    } else {
+      t.check(false, "int array not coerced to Bytes")
+    }
+
+    // Out-of-range byte array rejected
+    bad_bytes: Record = ["at": "2026-01-15T10:30:00Z", "raw": [256], "title": "ok", "owner": "a"]
+    t.check(sc.validate(bad_bytes, :create).size > 0, "byte value 256 rejected")
+
+    // $unset allows unsetting field required only on :create, blocks field required on :update
+    patch_ok: Record = ["$unset": ["title": true]]
+    t.check(sc.validate(patch_ok, :patch).size == 0, "$unset allows field required_on [:create]")
+    patch_no: Record = ["$unset": ["owner": true]]
+    t.check(sc.validate(patch_no, :patch).size > 0, "$unset blocks field required_on [:create, :update]")
+    nil
+  })
+
+  // 7. Logger logs 201 on create, 204 on remove, 302 on redirect
+  t.test("logger logs default statuses 201, 204, and 302", () {
+    logs = sync.Mutex(Array(String)).new([])
+    log_rule = builtin.logger((line: String) { logs.with (arr) { arr.push(line) } })
+
+    c_create = build_ctx("/items", :create)
+    c_create.phase = :after
+    _ = (log_rule)(c_create)
+
+    c_rem = build_ctx("/items", :remove, id: "1")
+    c_rem.phase = :after
+    _ = (log_rule)(c_rem)
+
+    c_redir = build_ctx("/items", :get, id: "1")
+    c_redir.phase = :after
+    c_redir.http.location = "/new"
+    _ = (log_rule)(c_redir)
+
+    c_err = build_ctx("/items", :get, id: "1")
+    c_err.phase = :error
+    c_err.http.status = 202
+    c_err.error = ServiceError.not_found()
+    _ = (log_rule)(c_err)
+
+    lines = logs.with (arr): Array(String) {
+      out: Array(String) = []
+      for s in arr { out.push(s) }
+      out
+    }
+    t.check(lines.size == 4, "4 log lines emitted")
+    t.check(lines[0].contains(" 201 "), "logger logs 201 for create")
+    t.check(lines[1].contains(" 204 "), "logger logs 204 for remove")
+    t.check(lines[2].contains(" 302 "), "logger logs 302 for redirect")
+    t.check(lines[3].contains(" 404 "), "logger prefers ctx.error status over ctx.http.status")
+    nil
+  })
+
+  // 8. Cache deletes invalid UTF-8 entries and ignores :error phase
+  t.test("cache deletes invalid UTF-8 entries and skips non-:after phases", () {
+    mc = MemoryCache.create_new()
+    port = mc.to_port()
+    crule = builtin.cache(port, 30000)
+
+    // Seed invalid UTF-8 bytes directly under the get key
+    bad_utf8 = Buf.new()
+    bad_utf8.push_byte(0xFF)
+    bad_utf8.push_byte(0xFE)
+    gk = "alumna:get:6:/items:1"
+    _ = port.set(gk, bad_utf8.to_bytes(), 30000)
+
+    c_get = build_ctx("/items", :get, id: "1")
+    c_get.phase = :before
+    _ = (crule)(c_get)
+    t.check(!c_get.result_set, "invalid UTF-8 cache entry is a miss")
+    deleted = switch port.get(gk) {
+      case nil { true }
+      else { false }
+    }
+    t.check(deleted, "invalid UTF-8 cache entry was deleted")
+
+    // Calling cache rule in :error phase must not bump fgen
+    c_err = build_ctx("/items", :create)
+    c_err.phase = :error
+    _ = (crule)(c_err)
+    fgen_absent = switch port.get("alumna:fgen:/items") {
+      case nil { true }
+      else { false }
+    }
+    t.check(fgen_absent, "cache rule does not bump fgen in :error phase")
+    nil
+  })
+
+  // 9. Session.rotate keeps old_sid in store when start() fails
+  t.test("Session.rotate preserves old session in backing store if start fails", () {
+    store_data = sync.Mutex(Hash(String, String)).new(Hash(String, String).new())
+    store_data.with (m) { m["old-sid"] = "{\"uid\":\"1\"}" }
+    fail_set = sync.AtomicBool.new(true)
+    port = builtin.SessionStorePort.new(
+      3600,
+      (sid: String): String? | StoreError { store_data.with (m): String? { m.get(sid) } },
+      (sid: String, val: String, ttl_sec: Int): Void | StoreError {
+        _ = ttl_sec
+        if fail_set.load() {
+          return StoreError { msg: "write outage" }
+        }
+        store_data.with (m) { m[sid] = val }
+        nil
+      },
+      (sid: String): Void | StoreError {
+        store_data.with (m) { m.delete(sid) }
+        nil
+      }
+    )
+    sess = builtin.Session.create_new(port)
+    ctx = build_ctx("/login", :create)
+    ctx.store["alumna.sid"] = "old-sid"
+    ctx.store["session"] = ["uid": "1"]
+    res = sess.rotate(ctx, ["uid": "1"])
+    t.check(if _ = res { false } else e { e.status == 500 }, "rotate returns 500 when start fails")
+    t.check(!ctx.store.has("alumna.sid") && !ctx.store.has("session"), "rotate clears ctx.store on failure")
+    still_in_store = store_data.with (m): Bool { m.has("old-sid") }
+    t.check(still_in_store, "rotate preserves old_sid in backing store when start fails")
+    nil
+  })
+
+  // 10. handle_http checks route/method before body decode; WS validates frame field types & strips transient keys
+  t.test("HTTP checks route before body decode and WS validates frame fields & strips transient keys", () {
+    app = App.builder()
+      .before(builtin.logger((line: String) { _ = line }), on: :all)
+      .after(builtin.logger((line: String) { _ = line }), on: :all)
+      .use_memory("/items")
+      .build()
+
+    // Invalid JSON on unknown route -> 404 (not 400!)
+    r404 = app.handle_http(http.Request.build("POST", "/missing", body: "{not json".bytes))
+    t.check(r404.status == 404, "unknown route with bad body returns 404 before body decode")
+
+    // Invalid JSON on disallowed verb -> 405 (not 400!)
+    r405 = app.handle_http(http.Request.build("POST", "/items/1", body: "{not json".bytes))
+    t.check(r405.status == 405, "disallowed verb with bad body returns 405 before body decode")
+
+    // WS malformed frame field types return 400
+    sock = SocketClient.open(app, ws_id: 500)
+    bad_data = sock.send_raw("{\"id\":1,\"method\":\"create\",\"path\":\"/items\",\"data\":\"not-an-object\"}")
+    t.check(bad_data.contains("400"), "WS rejects non-object data with 400")
+    bad_params = sock.send_raw("{\"id\":2,\"method\":\"find\",\"path\":\"/items\",\"params\":[1,2]}")
+    t.check(bad_params.contains("400"), "WS rejects non-object params with 400")
+    bad_param_val = sock.send_raw("{\"id\":3,\"method\":\"find\",\"path\":\"/items\",\"params\":{\"a\":{\"nested\":1}}}")
+    t.check(bad_param_val.contains("400"), "WS rejects non-scalar param value with 400")
+    bad_rid = sock.send_raw("{\"id\":4,\"method\":\"get\",\"path\":\"/items\",\"resource_id\":true}")
+    t.check(bad_rid.contains("400"), "WS rejects boolean resource_id with 400")
+
+    // SocketClient.call with params + pushed()/pop_pushed()
+    _ = sock.call(:create, "/items", id: 5, data: ["name": "a"])
+    _ = sock.call(:create, "/items", id: 6, data: ["name": "b"])
+    if found = sock.call(:find, "/items", id: 7, params: ["$limit": 1]) {
+      if arr = found.get("result") {
+        switch arr {
+          case xs: Array(AnyData) { t.check(xs.size == 1, "SocketClient.call passes params ($limit=1)") }
+          else { t.check(false, "expected result array") }
+        }
+      } else {
+        t.check(false, "missing result")
+      }
+    } else _ {
+      t.check(false, "SocketClient.call failed")
+    }
+    _ = app.connections.send(sock.connection_id, "hello-push")
+    t.check(sock.pushed().size == 1 && sock.pushed()[0] == "hello-push", "SocketClient.pushed returns inbox copy")
+    t.check((sock.pop_pushed() ?? "") == "hello-push" && sock.pushed_count() == 0, "SocketClient.pop_pushed pops FIFO")
+    sock.close()
+
+    // AppClient.set_header replaces rather than duplicates
+    client = AppClient.new(app)
+    client.set_header("X-Token", "first")
+    client.set_header("x-token", "second")
+    t.check(client.default_headers.size == 1 && client.default_headers[0].value == "second", "AppClient.set_header replaces case-insensitively")
+
+    // Verify WS transient keys (alumna.t0 / alumna.cache.*) are stripped between frames
+    // and RuleContext.call strips them when spawning child dispatch
+    saw_leaked_ws = sync.AtomicBool.new(false)
+    saw_leaked_call = sync.AtomicBool.new(false)
+    iso_app = App.builder()
+      .use_memory("/parent", setup: (sb: ServiceBuilder) {
+        sb.before((ctx: RuleContext): ServiceError? {
+          if ctx.store.has("alumna.t0") || ctx.store.has("alumna.cache.hit") || ctx.store.has("alumna.cache.fgen") {
+            saw_leaked_ws.store(true)
+          }
+          ctx.store["alumna.t0"] = 12345
+          ctx.store["alumna.cache.hit"] = true
+          ctx.store["alumna.cache.fgen"] = 7
+          _ = ctx.call("/child", :find)
+          nil
+        }, on: :all)
+      })
+      .use_memory("/child", setup: (sb: ServiceBuilder) {
+        sb.before((ctx: RuleContext): ServiceError? {
+          if ctx.store.has("alumna.t0") || ctx.store.has("alumna.cache.hit") || ctx.store.has("alumna.cache.fgen") {
+            saw_leaked_call.store(true)
+          }
+          nil
+        }, on: :all)
+      })
+      .build()
+    s2 = SocketClient.open(iso_app, ws_id: 501)
+    _ = s2.call(:find, "/parent", id: 1)
+    _ = s2.call(:find, "/parent", id: 2)
+    s2.close()
+    t.check(!saw_leaked_ws.load(), "WS strips transient alumna.* keys between frames")
+    t.check(!saw_leaked_call.load(), "RuleContext.call strips transient alumna.* keys")
+    nil
+  })
+
+  t.finish()
+}

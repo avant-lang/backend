@@ -193,7 +193,6 @@ pub const class App {
     // 2. Service method (skipped if Before short-circuited with ctx.set_result)
     method_ran = false
     if !ctx.result_set {
-      ctx.phase = :after
       if res = svc.port.call_method(ctx) {
         ctx.set_result(res)
         method_ran = true
@@ -203,6 +202,7 @@ pub const class App {
         return
       }
     }
+    ctx.phase = :after
 
     // 3. After phase
     if !run_phase(pipe.after_rules, ctx, :after) {
@@ -223,17 +223,6 @@ pub const class App {
     in_kind = serializer_from_header(req.header("Content-Type")) ?? self.default_serializer
     out_kind = serializer_from_header(req.header("Accept")) ?? in_kind
 
-    body = req.body()
-    if self.max_body_size > 0 && body.size > self.max_body_size {
-      return write_error_response(ServiceError { status: 413, msg: "Payload Too Large", details: nil }, out_kind)
-    }
-
-    data = if d = decode_body(in_kind, body) {
-      d
-    } else err {
-      return write_error_response(err, out_kind)
-    }
-
     app = self
     rr = resolve_route_path(req.path, (p: String): Bool { app.services.has(p) })
     if r = rr {
@@ -241,6 +230,15 @@ pub const class App {
       has_id = if _ = r.resource_id { true } else { false }
       m_opt = resolve_http_method(req.method, has_id)
       if m = m_opt {
+        body = req.body()
+        if self.max_body_size > 0 && body.size > self.max_body_size {
+          return write_error_response(ServiceError { status: 413, msg: "Payload Too Large", details: nil }, out_kind)
+        }
+        data = if d = decode_body(in_kind, body) {
+          d
+        } else err {
+          return write_error_response(err, out_kind)
+        }
         hv = headers_view_from_http(req)
         pv = params_view_from_http(req)
         rip = resolve_remote_ip(req.peer(), hv, self.trust_mode, self.trusted_cidrs)
@@ -320,7 +318,9 @@ pub const class App {
         switch rid_v {
           case s: String { rid = s }
           case n: Int { rid = "${n}" }
-          else { }
+          else {
+            return encode_ws_error(req_id, ServiceError.bad_request("resource_id must be a string or integer"))
+          }
         }
       }
       if m == :create || m == :find {
@@ -332,7 +332,9 @@ pub const class App {
       if dv = frame.get("data") {
         switch dv {
           case h: Hash(String, AnyData) { data = h }
-          else { }
+          else {
+            return encode_ws_error(req_id, ServiceError.bad_request("data must be an object"))
+          }
         }
       }
       p_hash = Hash(String, String).new()
@@ -347,15 +349,23 @@ pub const class App {
                   case f: Float64 {
                     if f.is_finite() {
                       p_hash[k] = "${f}"
+                    } else {
+                      return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a finite scalar"))
                     }
                   }
                   case b: Bool { p_hash[k] = if b { "true" } else { "false" } }
-                  else { }
+                  else {
+                    return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar"))
+                  }
                 }
+              } else {
+                return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar"))
               }
             }
           }
-          else { }
+          else {
+            return encode_ws_error(req_id, ServiceError.bad_request("params must be an object"))
+          }
         }
       }
 
@@ -395,7 +405,10 @@ pub const class App {
       ctx.store = store
       self.dispatch(svc, ctx)
 
-      // Persist updated session store back for subsequent frames on this socket
+      // Strip per-request transient keys before persisting session store back
+      ctx.store.delete("alumna.t0")
+      ctx.store.delete("alumna.cache.hit")
+      ctx.store.delete("alumna.cache.fgen")
       if s = json_codec.encode_record(ctx.store) {
         updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: s }
         self.ws_sessions.with (st) {

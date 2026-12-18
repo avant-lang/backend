@@ -13,15 +13,15 @@ pub fn main {
 
   // 1. AppClient + SocketClient + build_ctx + run_rule
   sc = Schema.builder()
-  .str("text")
-  .int("count", required: false)
-  .build()
+    .str("text")
+    .int("count", required: false)
+    .build()
   my_app = App.builder()
-  .use_memory("/messages", schema: sc, setup: (sb: ServiceBuilder) {
-    sb.before(builtin.validate(sc), on: :write)
-    sb.before(builtin.timestamp(["updated_at"]), on: :write)
-  })
-  .build()
+    .use_memory("/messages", schema: sc, setup: (sb: ServiceBuilder) {
+      sb.before(builtin.validate(sc), on: :write)
+      sb.before(builtin.timestamp(["updated_at"]), on: :write)
+    })
+    .build()
 
   client = AppClient.new(my_app)
   client.set_header("X-Test", "1")
@@ -81,7 +81,7 @@ pub fn main {
   run_adapter_suite(t, "MemoryAdapter", (s: Schema): ServicePort { MemoryAdapter.create_new(schema: s).to_port() })
 
   // 3. Adapter compliance suite on SqliteAdapter
-  db_path = "/tmp/avant_alumna_slice5_test.db"
+  db_path = "/tmp/avant_alumna_sqlite_test.db"
   _ = fs.delete(db_path)
   _ = fs.delete("${db_path}-wal")
   _ = fs.delete("${db_path}-shm")

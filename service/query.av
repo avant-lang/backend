@@ -165,8 +165,15 @@ pub class Query {
           if colon > 0 {
             fname = trimmed[..colon]
             dstr = trimmed[(colon + 1)..]
-            dir = if dstr == "-1" || dstr == "desc" { -1 } else { 1 }
-            q.sort.push(SortKey { field: fname, dir: dir })
+            if dstr == "-1" || dstr == "desc" {
+              q.sort.push(SortKey { field: fname, dir: -1 })
+            } else if dstr == "1" || dstr == "asc" {
+              q.sort.push(SortKey { field: fname, dir: 1 })
+            } else {
+              if _ = q.parse_error { } else {
+                q.parse_error = ServiceError.bad_request("invalid $sort direction: '${dstr}'")
+              }
+            }
           } else {
             q.sort.push(SortKey { field: trimmed, dir: 1 })
           }
@@ -269,9 +276,14 @@ pub class Query {
       buf.push_str("${fk.size}:${fk}:")
       conds = self.filters.get(fk) ?? []
       buf.push_str("${conds.size}:")
+      tokens: Array(String) = []
       for rc in conds {
         op_s = rc.op.to_s()
-        buf.push_str("${op_s.size}:${op_s}:${rc.raw.size}:${rc.raw};")
+        tokens.push("${op_s.size}:${op_s}:${rc.raw.size}:${rc.raw};")
+      }
+      tokens.sort()
+      for tok in tokens {
+        buf.push_str(tok)
       }
     }
     buf.push_str("l:")

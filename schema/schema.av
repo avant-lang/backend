@@ -135,6 +135,13 @@ pub const class FieldDescriptor {
     }
     self.required
   }
+
+  pub fn blocks_unset: Bool {
+    if self.has_required_on {
+      return self.is_required_for(:update) || self.is_required_for(:patch)
+    }
+    self.required
+  }
 }
 
 pub const class Schema {
@@ -213,7 +220,7 @@ pub const class Schema {
               if uf = self.field_by_name(uk) {
                 if uf.read_only {
                   errs.push(FieldError { field: join_path(prefix, uk), msg: "field is read-only" })
-                } else if uf.required {
+                } else if uf.blocks_unset() {
                   errs.push(FieldError { field: join_path(prefix, uk), msg: "cannot unset required field" })
                 }
               } else if self.strict {
@@ -272,6 +279,29 @@ pub const class Schema {
         else { }
       }
 
+      // 4b. Coerce JSON/MsgPack wire representations for :time_t and :bytes_t
+      if f.kind == :time_t {
+        switch val {
+          case ts: String {
+            if tm = time.Time.parse_iso(ts) {
+              val = tm
+              data[f.name] = tm
+            }
+          }
+          else { }
+        }
+      } else if f.kind == :bytes_t {
+        switch val {
+          case arr: Array(AnyData) {
+            if bs = coerce_int_array_to_bytes(arr) {
+              val = bs
+              data[f.name] = bs
+            }
+          }
+          else { }
+        }
+      }
+
       // 5. Type check
       if !matches_type(val, f.kind) {
         errs.push(FieldError { field: fpath, msg: "must be ${f.kind.label()}" })
@@ -281,10 +311,11 @@ pub const class Schema {
       // 6. Type-specific checks
       switch val {
         case s: String {
-          if f.min_length >= 0 && s.size < f.min_length {
+          clen = utf8_len(s)
+          if f.min_length >= 0 && clen < f.min_length {
             errs.push(FieldError { field: fpath, msg: "must be at least ${f.min_length} characters" })
           }
-          if f.max_length >= 0 && s.size > f.max_length {
+          if f.max_length >= 0 && clen > f.max_length {
             errs.push(FieldError { field: fpath, msg: "must be at most ${f.max_length} characters" })
           }
           if ferr = check_format(f.format, s) {
@@ -324,7 +355,29 @@ pub const class Schema {
             }
           } else if et = f.element_type {
             for idx, item in arr {
-              if !matches_type(item, et) {
+              cur = item
+              if et == :time_t {
+                switch cur {
+                  case ts: String {
+                    if tm = time.Time.parse_iso(ts) {
+                      cur = tm
+                      arr[idx] = tm
+                    }
+                  }
+                  else { }
+                }
+              } else if et == :bytes_t {
+                switch cur {
+                  case iarr: Array(AnyData) {
+                    if bs = coerce_int_array_to_bytes(iarr) {
+                      cur = bs
+                      arr[idx] = bs
+                    }
+                  }
+                  else { }
+                }
+              }
+              if !matches_type(cur, et) {
                 errs.push(FieldError { field: "${fpath}[${idx}]", msg: "must be ${et.label()}" })
               }
             }
@@ -350,6 +403,34 @@ fn join_path(prefix: String, name: String): String {
     return name
   }
   "${prefix}.${name}"
+}
+
+fn utf8_len(s: String): Int {
+  count = 0
+  for i in 0..s.size {
+    if (s[i] & 0xC0) != 0x80 {
+      count += 1
+    }
+  }
+  count
+}
+
+fn coerce_int_array_to_bytes(arr: Array(AnyData)): Bytes? {
+  buf = Buf.new(arr.size)
+  for item in arr {
+    switch item {
+      case n: Int {
+        if n < 0 || n > 255 {
+          return nil
+        }
+        buf.push_byte(n)
+      }
+      else {
+        return nil
+      }
+    }
+  }
+  buf.to_bytes()
 }
 
 pub fn matches_type(val: AnyData, kind: FieldType): Bool {
@@ -453,6 +534,11 @@ pub class SchemaBuilder {
   ): SchemaBuilder {
     if partial && !unique {
       panic("Schema field '${name}': partial requires unique: true")
+    }
+    for existing in self.fields {
+      if existing.name == name {
+        panic("Schema field '${name}': duplicate field definition")
+      }
     }
     self.fields.push(FieldDescriptor.new(
       name, kind, required, nullable, unique, indexed, partial, read_only,

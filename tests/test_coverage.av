@@ -122,18 +122,18 @@ pub fn main {
 
   cf = CustomFormat.new("starts_x", (s: String): Bool { s.starts_with("x") }, "must start with x")
   full_sc = Schema.builder(strict: false)
-  .str("code", min_length: 2, max_length: 5, custom_format: cf)
-  .int("n", required: false)
-  .float("f", required: false)
-  .bool("flag", required: false)
-  .time("at", required: false)
-  .bytes("bin", required: false)
-  .any("extra", required: false, nullable: true)
-  .hash("meta", (sub: SchemaBuilder) { _ = sub.str("k") }, required: false)
-  .array_of("tags", :str, required: false)
-  .str("ro", read_only: true, required: false)
-  .index(["code", "n"], unique: true, partial: true)
-  .build()
+    .str("code", min_length: 2, max_length: 5, custom_format: cf)
+    .int("n", required: false)
+    .float("f", required: false)
+    .bool("flag", required: false)
+    .time("at", required: false)
+    .bytes("bin", required: false)
+    .any("extra", required: false, nullable: true)
+    .hash("meta", (sub: SchemaBuilder) { _ = sub.str("k") }, required: false)
+    .array_of("tags", :str, required: false)
+    .str("ro", read_only: true, required: false)
+    .index(["code", "n"], unique: true, partial: true)
+    .build()
 
   d_meta: Record = ["k": "v"]
   d_tags: Array(AnyData) = ["a", "b"]
@@ -174,7 +174,7 @@ pub fn main {
   big_map = empty_record()
   for i in 0..20 { big_map["k${i}"] = -1000 * (i + 1) }
   mp_rec: Record = ["ls": long_s, "lb": long_s.bytes, "arr": big_arr, "map": big_map, "n": nil, "f": 3.25]
-  enc_mp = msgpack.encode_record(mp_rec)
+  enc_mp = if b = msgpack.encode_record(mp_rec) { b } else _ { "".bytes }
   if dec_mp = msgpack.decode_record(enc_mp) {
     t.check((dig_str(dec_mp, "ls") ?? "").size == 300, "msgpack str16 roundtrip")
   } else _ { t.check(false, "msgpack big decode failed") }
@@ -255,25 +255,25 @@ pub fn main {
   commit_seen = sync.AtomicBool.new(false)
   all_scopes: Array(MethodScope) = [:read, :mutate, :find, :get, :create, :update, :patch, :remove]
   app2 = App.builder()
-  .before_on((ctx: RuleContext): ServiceError? { nil }, all_scopes)
-  .after_commit((ctx: RuleContext): ServiceError? {
-    commit_seen.store(true)
-    nil
-  }, on: :create)
-  .on_error((ctx: RuleContext): ServiceError? {
-    err_seen.store(true)
-    nil
-  }, on: :all)
-  .on_stop(() { })
-  .use_memory("/items", setup: (sb: ServiceBuilder) {
-    sb.before((ctx: RuleContext): ServiceError? {
-      if (dig_str(ctx.data, "boom") ?? "") == "yes" {
-        return ServiceError.bad_request("boom!")
-      }
+    .before_on((ctx: RuleContext): ServiceError? { nil }, all_scopes)
+    .after_commit((ctx: RuleContext): ServiceError? {
+      commit_seen.store(true)
       nil
     }, on: :create)
-  })
-  .build()
+    .on_error((ctx: RuleContext): ServiceError? {
+      err_seen.store(true)
+      nil
+    }, on: :all)
+    .on_stop(() { })
+    .use_memory("/items", setup: (sb: ServiceBuilder) {
+      sb.before((ctx: RuleContext): ServiceError? {
+        if (dig_str(ctx.data, "boom") ?? "") == "yes" {
+          return ServiceError.bad_request("boom!")
+        }
+        nil
+      }, on: :create)
+    })
+    .build()
 
   c2 = AppClient.new(app2)
   d_ok: Record = ["name": "ok"]

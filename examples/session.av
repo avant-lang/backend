@@ -16,8 +16,8 @@ pub fn main {
   )
 
   profile_schema = Schema.builder()
-  .str("bio", max_length: 500)
-  .build()
+    .str("bio", max_length: 500)
+    .build()
 
   login_rule = (ctx: RuleContext): ServiceError? {
     email = dig_str(ctx.data, "email") ?? return ServiceError.bad_request("email required")
@@ -27,14 +27,14 @@ pub fn main {
   }
 
   my_app = App.builder()
-  .use_memory("/login", setup: (sb: ServiceBuilder) {
-    sb.after(login_rule, on: :create)
-  })
-  .use_memory("/profiles", schema: profile_schema, setup: (sb: ServiceBuilder) {
-    sb.before(sess.rule(), on: :all)
-    sb.before(builtin.validate(profile_schema), on: :write)
-  })
-  .build()
+    .use_memory("/login", setup: (sb: ServiceBuilder) {
+      sb.after(login_rule, on: :create)
+    })
+    .use_memory("/profiles", schema: profile_schema, setup: (sb: ServiceBuilder) {
+      sb.before(sess.rule(), on: :all)
+      sb.before(builtin.validate(profile_schema), on: :write)
+    })
+    .build()
 
   if srv = http.listen(3003, host: "127.0.0.1") {
     _ = my_app.mount_server(srv)

@@ -13,19 +13,19 @@ pub fn main {
   cache_rule = builtin.cache(cache_port, 5000)
 
   note_schema = Schema.builder()
-  .str("title", min_length: 1)
-  .str("body", required: false)
-  .build()
+    .str("title", min_length: 1)
+    .str("body", required: false)
+    .build()
 
   my_app = App.builder()
-  .before(builtin.rate_limit(limit: 120, window_sec: 60, store: rl_store), on: :all)
-  .use_memory("/notes", schema: note_schema, setup: (sb: ServiceBuilder) {
-    sb.before(builtin.jwt_rule(secret), on: :all)
-    sb.before(builtin.validate(note_schema), on: :write)
-    sb.before(cache_rule, on: :read)
-    sb.after(cache_rule, on: :all)
-  })
-  .build()
+    .before(builtin.rate_limit(limit: 120, window_sec: 60, store: rl_store), on: :all)
+    .use_memory("/notes", schema: note_schema, setup: (sb: ServiceBuilder) {
+      sb.before(builtin.jwt_rule(secret), on: :all)
+      sb.before(builtin.validate(note_schema), on: :write)
+      sb.before(cache_rule, on: :read)
+      sb.after(cache_rule, on: :all)
+    })
+    .build()
 
   demo_claims: Record = ["sub": "user-1", "role": "admin"]
   if token = builtin.jwt_encode(demo_claims, secret) {

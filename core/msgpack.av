@@ -11,7 +11,7 @@ import std.time
 const max_container_items = 65536
 const max_depth = 64
 
-fn pack_any(p: msgpack.Packer, v: AnyData) {
+fn pack_any(p: msgpack.Packer, v: AnyData): Void | CodecError {
   switch v {
     case nil {
       p.write_nil()
@@ -23,6 +23,9 @@ fn pack_any(p: msgpack.Packer, v: AnyData) {
       p.write_int(n)
     }
     case f: Float64 {
+      if !f.is_finite() {
+        return CodecError { msg: "cannot encode non-finite float as msgpack" }
+      }
       p.write_f64(f)
     }
     case s: String {
@@ -37,7 +40,7 @@ fn pack_any(p: msgpack.Packer, v: AnyData) {
     case arr: Array(AnyData) {
       _ = p.start_array(arr.size)
       for item in arr {
-        pack_any(p, item)
+        pack_any(p, item)?
       }
     }
     case h: Hash(String, AnyData) {
@@ -46,7 +49,7 @@ fn pack_any(p: msgpack.Packer, v: AnyData) {
       for k in keys {
         p.write_str(k)
         if val = h.get(k) {
-          pack_any(p, val)
+          pack_any(p, val)?
         } else {
           p.write_nil()
         }
@@ -55,28 +58,28 @@ fn pack_any(p: msgpack.Packer, v: AnyData) {
   }
 }
 
-pub fn write_mp(buf: Buf, v: AnyData) {
+pub fn write_mp(buf: Buf, v: AnyData): Void | CodecError {
   p = msgpack.packer_into(buf)
-  pack_any(p, v)
+  pack_any(p, v)?
 }
 
-pub fn encode_any(v: AnyData): Bytes {
+pub fn encode_any(v: AnyData): Bytes | CodecError {
   p = msgpack.packer()
-  pack_any(p, v)
+  pack_any(p, v)?
   p.finish()
 }
 
-pub fn encode_record(r: Record): Bytes {
+pub fn encode_record(r: Record): Bytes | CodecError {
   p = msgpack.packer()
-  pack_any(p, r)
+  pack_any(p, r)?
   p.finish()
 }
 
-pub fn encode_records(rs: Array(Record)): Bytes {
+pub fn encode_records(rs: Array(Record)): Bytes | CodecError {
   p = msgpack.packer()
   _ = p.start_array(rs.size)
   for r in rs {
-    pack_any(p, r)
+    pack_any(p, r)?
   }
   p.finish()
 }

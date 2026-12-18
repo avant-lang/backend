@@ -12,11 +12,11 @@ fn main {
 
   t.test("Query parsing, typed coercion, limit caps, and fingerprint", () {
     user_schema = Schema.builder()
-    .str("name")
-    .int("age")
-    .bool("active", required: false)
-    .array_of("tags", :str, required: false)
-    .build()
+      .str("name")
+      .int("age")
+      .bool("active", required: false)
+      .array_of("tags", :str, required: false)
+      .build()
 
     q = Query.parse([
       ("age[$gte]", "18"),
@@ -98,10 +98,10 @@ fn main {
 
   t.test("MemoryAdapter CRUD, unique constraints, filtering, sorting, skip/limit, $select, $unset", () {
     user_schema = Schema.builder()
-    .str("email", format: :email, unique: true)
-    .int("age")
-    .str("bio", required: false)
-    .build()
+      .str("email", format: :email, unique: true)
+      .int("age")
+      .str("bio", required: false)
+      .build()
     adapter = MemoryAdapter.create_new(user_schema)
     port = adapter.to_port()
 

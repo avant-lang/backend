@@ -264,7 +264,17 @@ fn extract_forwarded_ips(hdr: String): Array(String) {
 
 fn extract_xff_ips(hdr: String): Array(String) {
   out: Array(String) = []
-  for part in hdr.split(",") {
+  src = if hdr.size > 2048 {
+    tail = hdr[(hdr.size - 2048)..]
+    if comma = tail.index_of(",") {
+      tail[(comma + 1)..]
+    } else {
+      return out
+    }
+  } else {
+    hdr
+  }
+  for part in src.split(",") {
     cand = strip_forwarded_ip(part)
     if _ = parse_ip(cand) {
       out.push(cand)
