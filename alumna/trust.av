@@ -1,6 +1,6 @@
 // Reverse-proxy trust & CIDR IPv4/IPv6 matching (RFC 7239 Forwarded, X-Forwarded-For, X-Real-IP).
 
-import service.context { HeadersView, ascii_lower }
+import alumna.context { HeadersView, ascii_lower }
 
 pub enum TrustMode {
   none
@@ -337,6 +337,8 @@ pub fn resolve_remote_ip(direct_peer: String, headers: HeadersView, mode: TrustM
     if ips.size > 0 {
       return pick_from_chain(ips, peer, mode, cidrs)
     }
+    // Never fall through to X-Real-IP when X-Forwarded-For is present but invalid/overlong.
+    return peer
   }
   if xri = headers.get("x-real-ip") {
     cand = strip_forwarded_ip(xri)

@@ -1,63 +1,43 @@
-// Multi-service example with inter-service `ctx.call`, schema validation, and SQLite persistence.
-import app { App, ServiceBuilder }
-import core.types { dig_str }
-import rule.builtin
-import schema.schema { Schema }
-import service.context { RuleContext }
-import service.error { ServiceError }
-import service.sqlite_adapter { SqliteAdapter }
-import std.http
+// Multi-service SQLite Users + Posts API with author attachment and indexed queries.
 
-pub fn main {
-  user_schema = Schema.builder()
+import alumna { App, Context, Schema, ServiceError }
+
+fn require_user(ctx: Context): ServiceError? {
+  uid = ctx.headers.get("x-user-id") ?? return ServiceError.unauthorized("Missing X-User-Id header")
+  ctx.store["user_id"] = uid
+  nil
+}
+
+fn attach_author(ctx: Context): ServiceError? {
+  if uid = ctx.store_str("user_id") {
+    ctx.data["user_id"] = uid
+    return nil
+  }
+  ServiceError.unauthorized()
+}
+
+fn main {
+  users = Schema.new()
     .str("email", format: :email, unique: true)
-    .str("name", min_length: 1)
-    .build()
+    .str("name", min_length: 1, required_on: [:create, :update])
 
-  post_schema = Schema.builder()
-    .str("user_id")
+  posts = Schema.new()
     .str("title", min_length: 1)
-    .str("body")
-    .build()
+    .str("body", min_length: 1)
+    .str("user_id", indexed: true)
 
-  users_db = if sa = SqliteAdapter.create_new("alumna_demo.db", "users", schema: user_schema) {
-    sa.to_port()
-  } else e {
-    panic("sqlite users: ${e.message()}")
-  }
-
-  posts_db = if sa = SqliteAdapter.create_new("alumna_demo.db", "posts", schema: post_schema) {
-    sa.to_port()
-  } else e {
-    panic("sqlite posts: ${e.message()}")
-  }
-
-  // Verify referenced user exists via inter-service call before creating a post.
-  verify_author = (ctx: RuleContext): ServiceError? {
-    uid = dig_str(ctx.data, "user_id") ?? return ServiceError.bad_request("user_id required")
-    if _ = ctx.call("/users", :get, id: uid) {
-      return nil
-    } else _ {
-      return ServiceError.unprocessable("Referenced user does not exist")
+  app = App.new()
+    .logger()
+    .sqlite("/users", "/tmp/alumna_users_posts.db", table: "users", schema: users) (s) {
+      s.before(require_user, on: :write)
     }
-  }
+    .sqlite("/posts", "/tmp/alumna_users_posts.db", table: "posts", schema: posts) (s) {
+      s.before(require_user)
+      s.before(attach_author, on: :create)
+    }
 
-  my_app = App.builder()
-    .use_service("/users", users_db, setup: (sb: ServiceBuilder) {
-      sb.before(builtin.validate(user_schema), on: :write)
-    })
-    .use_service("/posts", posts_db, setup: (sb: ServiceBuilder) {
-      sb.before(builtin.validate(post_schema), on: :write)
-      sb.before(verify_author, on: :create)
-      sb.before(builtin.timestamp(["created_at"]), on: :create)
-    })
-    .build()
-
-  if srv = http.listen(3001, host: "127.0.0.1") {
-    _ = my_app.mount_server(srv)
-    print("Listening on http://127.0.0.1:3001")
-    srv.serve()
-  } else e {
-    print("listen failed: ${e.message}")
+  app.listen(3000, host: "127.0.0.1") else e {
+    puts("listen failed: ${e.message()}")
+    return
   }
 }

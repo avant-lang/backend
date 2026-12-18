@@ -1,31 +1,29 @@
-// Basic Alumna messages API with validation, timestamps, CORS, and live HTTP + WebSocket server.
-import app { App, ServiceBuilder }
-import core.types { AnyData }
-import rule.builtin
-import schema.schema { Schema }
-import std.http
+// Messages API example: Schema, custom auth rule, logger, CORS, and auto-validated memory service.
 
-pub fn main {
-  msg_schema = Schema.builder()
-    .str("text", min_length: 1, max_length: 280)
-    .str("author", required: false, default_fn: (): AnyData { "anonymous" })
-    .build()
+import alumna { App, Context, Schema, ServiceError }
 
-  my_app = App.builder()
-    .before(builtin.cors(origins: ["*"]), on: :all)
-    .before(builtin.cors(origins: ["*"]), on: :options)
-    .use_memory("/messages", schema: msg_schema, setup: (sb: ServiceBuilder) {
-      sb.before(builtin.validate(msg_schema), on: :write)
-      sb.before(builtin.timestamp(["updated_at"]), on: :write)
-      sb.before(builtin.timestamp(["created_at"]), on: :create)
-    })
-    .build()
+fn authenticate(ctx: Context): ServiceError? {
+  if (ctx.headers.get("authorization") ?? "") == "Bearer secret" {
+    return nil
+  }
+  ServiceError.unauthorized("Missing or invalid token")
+}
 
-  if srv = http.listen(3000, host: "127.0.0.1") {
-    _ = my_app.mount_server(srv)
-    print("Listening on http://127.0.0.1:3000/messages")
-    srv.serve()
-  } else e {
-    print("listen failed: ${e.message}")
+fn main {
+  messages = Schema.new()
+    .str("body", min_length: 1, max_length: 500)
+    .str("author", required: false, default: "anonymous")
+    .bool("read", required: false, default: false)
+
+  app = App.new()
+    .logger()
+    .cors(origins: ["*"])
+    .memory("/messages", schema: messages) (s) {
+      s.before(authenticate)
+    }
+
+  app.listen(3000, host: "127.0.0.1") else e {
+    puts("listen failed: ${e.message()}")
+    return
   }
 }

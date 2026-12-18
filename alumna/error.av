@@ -1,0 +1,73 @@
+// Value-type errors for Alumna services, stores, and app configuration.
+
+import alumna.types { Record }
+
+pub struct ServiceError: Error {
+  pub status: Int
+  pub msg: String
+  pub details: Record? = nil
+
+  pub fn message: String {
+    self.msg
+  }
+
+  pub fn self.bad_request(msg: String = "Bad request", details: Record? = nil): ServiceError {
+    ServiceError { status: 400, msg: msg, details: details }
+  }
+
+  pub fn self.unauthorized(msg: String = "Unauthorized", details: Record? = nil): ServiceError {
+    ServiceError { status: 401, msg: msg, details: details }
+  }
+
+  pub fn self.forbidden(msg: String = "Forbidden", details: Record? = nil): ServiceError {
+    ServiceError { status: 403, msg: msg, details: details }
+  }
+
+  pub fn self.not_found(msg: String = "Not found", details: Record? = nil): ServiceError {
+    ServiceError { status: 404, msg: msg, details: details }
+  }
+
+  pub fn self.method_not_allowed(msg: String = "Method Not Allowed", details: Record? = nil): ServiceError {
+    ServiceError { status: 405, msg: msg, details: details }
+  }
+
+  pub fn self.conflict(msg: String = "Conflict", details: Record? = nil): ServiceError {
+    ServiceError { status: 409, msg: msg, details: details }
+  }
+
+  pub fn self.payload_too_large(msg: String = "Payload Too Large", details: Record? = nil): ServiceError {
+    ServiceError { status: 413, msg: msg, details: details }
+  }
+
+  pub fn self.unprocessable(msg: String = "Unprocessable entity", details: Record? = nil): ServiceError {
+    ServiceError { status: 422, msg: msg, details: details }
+  }
+
+  pub fn self.too_many_requests(msg: String = "Too many requests", details: Record? = nil): ServiceError {
+    ServiceError { status: 429, msg: msg, details: details }
+  }
+
+  pub fn self.internal(msg: String = "Internal server error", details: Record? = nil): ServiceError {
+    ServiceError { status: 500, msg: msg, details: details }
+  }
+
+  pub fn self.service_unavailable(msg: String = "Service unavailable", details: Record? = nil): ServiceError {
+    ServiceError { status: 503, msg: msg, details: details }
+  }
+}
+
+pub struct StoreError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+pub struct BuildError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}

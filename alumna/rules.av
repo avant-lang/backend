@@ -1,0 +1,986 @@
+// Built-in rules & auth stores: validate, timestamp, cors, logger, rate_limit,
+// cache, Session (cookie sessions), and HS256 JWT.
+
+import alumna.cache { Cache }
+import alumna.context { Context, Cookie, Provider, Result, SameSite, ascii_lower }
+import alumna.error { ServiceError, StoreError }
+import alumna.json_codec
+import alumna.engine { Rule }
+import alumna.schema { Method, Schema }
+import alumna.types { AnyData, Record, dig_int, dig_str, empty_record }
+import std.base64
+import std.crypto
+import std.hex
+import std.random
+import std.sync
+import std.time
+
+fn has_provider(list: Array(Provider), p: Provider): Bool {
+  for x in list {
+    if x == p {
+      return true
+    }
+  }
+  false
+}
+
+// ---- 1. Validate ----
+
+pub fn validate(schema: Schema): Rule {
+  (ctx: Context): ServiceError? {
+    errs = schema.validate(ctx.data, ctx.method)
+    if errs.size == 0 {
+      return nil
+    }
+    details = empty_record()
+    for fe in errs {
+      details[fe.field] = fe.msg
+    }
+    ServiceError.unprocessable("Validation failed", details: details)
+  }
+}
+
+// ---- 2. Timestamp ----
+
+pub fn timestamp(fields: Array(String)): Rule {
+  copied: Array(String) = []
+  for f in fields { copied.push(f) }
+  (ctx: Context): ServiceError? {
+    now = time.now()
+    for f in copied {
+      ctx.data[f] = now
+    }
+    nil
+  }
+}
+
+// ---- 3. CORS ----
+
+pub fn cors(
+  origins: Array(String) = ["*"],
+  methods: Array(String) = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  headers: Array(String) = ["Content-Type", "Authorization"],
+  credentials: Bool = false,
+  max_age: time.Duration = time.Duration.seconds(86400)
+): Rule {
+  allow_any = false
+  allowed: Array(String) = []
+  for o in origins {
+    if o == "*" {
+      allow_any = true
+    } else {
+      allowed.push(o)
+    }
+  }
+  if allow_any && credentials {
+    panic("alumna.cors: wildcard origin '*' cannot be combined with credentials: true")
+  }
+  methods_hdr = methods.join(", ")
+  headers_hdr = headers.join(", ")
+  max_age_str = "${max_age.in_sec()}"
+
+  (ctx: Context): ServiceError? {
+    req_origin = ctx.headers.get("origin")
+    origin_val: String? = if allow_any {
+      "*"
+    } else if ro = req_origin {
+      matched: String? = nil
+      for a in allowed {
+        if a == ro {
+          matched = ro
+          break
+        }
+      }
+      matched
+    } else {
+      nil
+    }
+
+    if ov = origin_val {
+      ctx.http.set_header("Access-Control-Allow-Origin", ov)
+      if ov != "*" {
+        ctx.http.set_header("Vary", "Origin")
+      }
+      if credentials {
+        ctx.http.set_header("Access-Control-Allow-Credentials", "true")
+      }
+    }
+
+    if ctx.method == :options {
+      ctx.http.set_header("Access-Control-Allow-Methods", methods_hdr)
+      ctx.http.set_header("Access-Control-Allow-Headers", headers_hdr)
+      if max_age.in_sec() > 0 {
+        ctx.http.set_header("Access-Control-Max-Age", max_age_str)
+      }
+      ctx.http.status = 204
+      ctx.set_result(:none)
+    }
+    nil
+  }
+}
+
+// ---- 4. Logger ----
+
+fn sanitize_log_field(s: String): String {
+  clean = true
+  for i in 0..s.size {
+    b = s[i]
+    if b < 32 || b == 127 || b == 34 {
+      clean = false
+      break
+    }
+  }
+  if clean {
+    return s
+  }
+  out = Buf.new(s.size)
+  for i in 0..s.size {
+    b = s[i]
+    if b < 32 || b == 127 || b == 34 {
+      out.push_byte(32)
+    } else {
+      out.push_byte(b)
+    }
+  }
+  out.to_s()
+}
+
+pub fn logger(sink: fn(String) =(line: String) { puts(line) }): Rule {
+  (ctx: Context): ServiceError? {
+    if ctx.phase == :before {
+      ctx.req_t0 = now_us()
+      return nil
+    }
+    t0 = if ctx.req_t0 > 0 { ctx.req_t0 } else { now_us() }
+    elapsed_us = now_us() - t0
+    if elapsed_us < 0 { elapsed_us = 0 }
+    tenths = elapsed_us / 100
+    whole = tenths / 10
+    frac = tenths % 10
+    status = if _ = ctx.http.location {
+      ctx.http.status ?? 302
+    } else if err = ctx.error {
+      err.status
+    } else if st = ctx.http.status {
+      st
+    } else {
+      switch ctx.method {
+        case create { 201 }
+        case remove { 204 }
+        else { 200 }
+      }
+    }
+    full_path = if id = ctx.id { "${ctx.path}/${id}" } else { ctx.path }
+    remote = sanitize_log_field(ctx.remote_ip)
+    meth = sanitize_log_field(ctx.http_method)
+    safe_path = sanitize_log_field(full_path)
+    (sink)("${remote} \"${meth} ${safe_path}\" ${status} ${whole}.${frac}ms")
+    nil
+  }
+}
+
+// ---- 5. Rate Limiter ----
+
+pub struct RateHit {
+  pub count: Int
+  pub reset_in_sec: Int
+}
+
+pub const class RateLimitStore {
+  pub hit_fn: fn(String, time.Duration): RateHit | StoreError
+
+  pub fn initialize(self.hit_fn) {
+  }
+
+  pub fn self.memory(cleanup_every: Int = 1024, max_entries: Int = 100000): RateLimitStore {
+    MemoryRateLimitStore.new(cleanup_every: cleanup_every, max_entries: max_entries).to_store()
+  }
+
+  pub fn hit(key: String, window: time.Duration): RateHit | StoreError {
+    (self.hit_fn)(key, window)
+  }
+}
+
+struct RlEntry {
+  pub count: Int
+  pub reset_at: Int
+}
+
+class RlState {
+  pub map: Hash(String, RlEntry) = Hash(String, RlEntry).new()
+  pub ops: Int = 0
+
+  pub fn initialize {
+  }
+
+  pub fn prune(now: Int) {
+    expired: Array(String) = []
+    for k in self.map.keys() {
+      if e = self.map.get(k), e.reset_at <= now {
+        expired.push(k)
+      }
+    }
+    for k in expired {
+      self.map.delete(k)
+    }
+  }
+
+  pub fn evict_one(skip_key: String) {
+    for k in self.map.keys() {
+      if k != skip_key {
+        self.map.delete(k)
+        return
+      }
+    }
+  }
+}
+
+const max_window_ms = 3153600000000 // 100 years in ms
+
+pub const class MemoryRateLimitStore {
+  state: sync.Mutex(RlState)
+  cleanup_every: Int
+  max_entries: Int
+
+  pub fn initialize(cleanup_every: Int = 1024, max_entries: Int = 100000) {
+    self.state = sync.Mutex(RlState).new(RlState.new())
+    self.cleanup_every = if cleanup_every <= 0 { 1024 } else { cleanup_every }
+    self.max_entries = if max_entries <= 0 { 100000 } else { max_entries }
+  }
+
+  pub fn hit(key: String, window: time.Duration): RateHit | StoreError {
+    if !window.is_positive() {
+      return StoreError { msg: "MemoryRateLimitStore.hit: window must be positive" }
+    }
+    now = now_ms()
+    win_ms = window.in_ms()
+    if win_ms <= 0 { win_ms = 1 }
+    if win_ms > max_window_ms { win_ms = max_window_ms }
+    ce = self.cleanup_every
+    me = self.max_entries
+    self.state.with (st): RateHit {
+      st.ops += 1
+      if st.ops >= ce {
+        st.ops = 0
+        st.prune(now)
+      }
+      if e = st.map.get(key) {
+        if e.reset_at > now {
+          nxt = e.count + 1
+          st.map[key] = RlEntry { count: nxt, reset_at: e.reset_at }
+          rem_ms = e.reset_at - now
+          rem_sec = (rem_ms + 999) / 1000
+          return RateHit { count: nxt, reset_in_sec: rem_sec }
+        }
+      }
+      if !st.map.has(key) && st.map.size >= me {
+        st.prune(now)
+        if st.map.size >= me {
+          st.evict_one(key)
+        }
+      }
+      st.map[key] = RlEntry { count: 1, reset_at: now + win_ms }
+      RateHit { count: 1, reset_in_sec: (win_ms + 999) / 1000 }
+    }
+  }
+
+  pub fn to_store: RateLimitStore {
+    m = self
+    RateLimitStore.new((k: String, w: time.Duration): RateHit | StoreError { m.hit(k, w) })
+  }
+}
+
+pub fn rate_limit(
+  limit: Int,
+  window: time.Duration = time.Duration.seconds(60),
+  store: RateLimitStore? = nil,
+  key_fn: (fn(Context): String)? = nil
+): Rule {
+  if limit <= 0 || !window.is_positive() {
+    panic("alumna.rate_limit: limit and window must be positive")
+  }
+  st = store ?? RateLimitStore.memory()
+  (ctx: Context): ServiceError? {
+    if ctx.method == :options {
+      return nil
+    }
+    k = if kf = key_fn { (kf)(ctx) } else { ctx.remote_ip }
+    res = st.hit(k, window)
+    switch res {
+      case StoreError {
+        return ServiceError.internal("rate limiter store error")
+      }
+      case rh: RateHit {
+        rem = limit - rh.count
+        if rem < 0 { rem = 0 }
+        ctx.http.set_header("X-RateLimit-Limit", "${limit}")
+        ctx.http.set_header("X-RateLimit-Remaining", "${rem}")
+        ctx.http.set_header("X-RateLimit-Reset", "${rh.reset_in_sec}")
+        if rh.count > limit {
+          return ServiceError.too_many_requests("Rate limit exceeded")
+        }
+        return nil
+      }
+    }
+  }
+}
+
+// ---- 6. Cache Rule ----
+
+fn cache_get_key(path: String, id: String): String { "alumna:get:${path.size}:${path}:${id}" }
+fn cache_fgen_key(path: String): String { "alumna:fgen:${path}" }
+fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path.size}:${path}:${fp}" }
+
+fn read_fgen(c: Cache, path: String): Int | StoreError {
+  switch c.get(cache_fgen_key(path)) {
+    case e: StoreError { e }
+    case raw: Bytes {
+      if s = String.from_utf8(raw) {
+        return s.to_i() ?? 0
+      }
+      0
+    }
+    case nil { 0 }
+  }
+}
+
+pub fn cache(
+  store: Cache,
+  ttl: time.Duration = time.Duration.seconds(30),
+  skip_providers: Array(Provider) = [:internal]
+): Rule {
+  if !ttl.is_positive() {
+    panic("alumna.cache: ttl must be positive")
+  }
+  skips: Array(Provider) = []
+  for p in skip_providers { skips.push(p) }
+
+  (ctx: Context): ServiceError? {
+    if ctx.phase == :before {
+      ctx.cache_hit = false
+      ctx.cache_fgen = nil
+      if has_provider(skips, ctx.provider) {
+        return nil
+      }
+      if ctx.method == :get {
+        if id = ctx.id {
+          gk = cache_get_key(ctx.path, id)
+          switch store.get(gk) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            case bs: Bytes {
+              if txt = String.from_utf8(bs) {
+                if rec = json_codec.decode_record(txt) {
+                  ctx.cache_hit = true
+                  ctx.set_record(rec)
+                  return nil
+                } else _ {
+                  _ = store.delete(gk)
+                }
+              } else {
+                _ = store.delete(gk)
+              }
+            }
+            case nil { }
+          }
+        }
+      } else if ctx.method == :find {
+        q = ctx.query()
+        if err = q.parse_error {
+          return err
+        }
+        gen = switch read_fgen(store, ctx.path) {
+          case StoreError { return ServiceError.internal("cache store error") }
+          case g: Int { g }
+        }
+        ctx.cache_fgen = gen
+        fk = cache_find_key(gen, ctx.path, q.fingerprint())
+        switch store.get(fk) {
+          case StoreError { return ServiceError.internal("cache store error") }
+          case bs: Bytes {
+            if txt = String.from_utf8(bs) {
+              if list = json_codec.decode_records(txt) {
+                ctx.cache_hit = true
+                ctx.set_records(list)
+                return nil
+              } else _ {
+                _ = store.delete(fk)
+              }
+            } else {
+              _ = store.delete(fk)
+            }
+          }
+          case nil { }
+        }
+      }
+      return nil
+    }
+
+    if ctx.phase != :after {
+      return nil
+    }
+
+    if ctx.method.is_mutate() {
+      switch store.incr(cache_fgen_key(ctx.path)) {
+        case StoreError { return ServiceError.internal("cache store error") }
+        else { }
+      }
+      if ctx.method == :remove {
+        if id = ctx.id {
+          switch store.delete(cache_get_key(ctx.path, id)) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            else { }
+          }
+        }
+      } else {
+        switch ctx.result {
+          case one (rec) {
+            rid = if ctx.method == :create { dig_str(rec, "id") ?? "" } else { ctx.id ?? (dig_str(rec, "id") ?? "") }
+            if rid.size > 0 {
+              if enc = json_codec.encode_record(rec) {
+                switch store.set(cache_get_key(ctx.path, rid), enc.bytes, ttl) {
+                  case StoreError { return ServiceError.internal("cache store error") }
+                  else { }
+                }
+              } else _ {
+                switch store.delete(cache_get_key(ctx.path, rid)) {
+                  case StoreError { return ServiceError.internal("cache store error") }
+                  else { }
+                }
+              }
+            }
+          }
+          else { }
+        }
+      }
+      return nil
+    }
+
+    if has_provider(skips, ctx.provider) || ctx.cache_hit {
+      return nil
+    }
+
+    if ctx.method == :get {
+      switch ctx.result {
+        case one (rec) {
+          if id = ctx.id {
+            if enc = json_codec.encode_record(rec) {
+              switch store.set_nx(cache_get_key(ctx.path, id), enc.bytes, ttl) {
+                case StoreError { return ServiceError.internal("cache store error") }
+                else { }
+              }
+            } else _ { }
+          }
+        }
+        else { }
+      }
+    } else if ctx.method == :find {
+      switch ctx.result {
+        case many (list) {
+          obs_gen = ctx.cache_fgen ?? 0
+          cur_gen = switch read_fgen(store, ctx.path) {
+            case StoreError { return ServiceError.internal("cache store error") }
+            case g: Int { g }
+          }
+          if cur_gen == obs_gen {
+            q = ctx.query()
+            if _ = q.parse_error {
+              return nil
+            }
+            fk = cache_find_key(obs_gen, ctx.path, q.fingerprint())
+            if enc = json_codec.encode_records(list) {
+              switch store.set_nx(fk, enc.bytes, ttl) {
+                case StoreError { return ServiceError.internal("cache store error") }
+                else { }
+              }
+            } else _ { }
+          }
+        }
+        else { }
+      }
+    }
+    nil
+  }
+}
+
+// ---- 7. Cookie Sessions ----
+
+pub fn cookie_value(header: String, name: String): String? {
+  if name.size == 0 || header.size == 0 {
+    return nil
+  }
+  n = header.size
+  i = 0
+  while i < n {
+    while i < n && (header[i] == 32 || header[i] == 9 || header[i] == 59) {
+      i += 1
+    }
+    if i >= n { break }
+    start = i
+    eq = -1
+    while i < n && header[i] != 59 {
+      if eq < 0 && header[i] == 61 {
+        eq = i
+      }
+      i += 1
+    }
+    if eq > start {
+      k = header[start..eq]
+      if k == name {
+        return header[(eq + 1)..i].strip()
+      }
+    }
+  }
+  nil
+}
+
+pub const class SessionStore {
+  pub default_ttl: time.Duration
+  pub get_fn: fn(String): String? | StoreError
+  pub set_fn: fn(String, String, time.Duration): Void | StoreError
+  pub delete_fn: fn(String): Void | StoreError
+
+  pub fn initialize(self.default_ttl, self.get_fn, self.set_fn, self.delete_fn) {
+  }
+
+  pub fn self.memory(
+    ttl: time.Duration = time.Duration.hours(24),
+    cleanup_every: Int = 1024,
+    max_entries: Int = 100000
+  ): SessionStore {
+    MemorySessionStore.new(ttl: ttl, cleanup_every: cleanup_every, max_entries: max_entries).to_store()
+  }
+}
+
+struct SessEntry {
+  pub data: String
+  pub expires_at: Int
+}
+
+class SessState {
+  pub map: Hash(String, SessEntry) = Hash(String, SessEntry).new()
+  pub ops: Int = 0
+
+  pub fn initialize {
+  }
+
+  pub fn prune(now: Int) {
+    expired: Array(String) = []
+    for k in self.map.keys() {
+      if e = self.map.get(k), e.expires_at <= now {
+        expired.push(k)
+      }
+    }
+    for k in expired {
+      self.map.delete(k)
+    }
+  }
+
+  pub fn evict_one(skip_key: String) {
+    for k in self.map.keys() {
+      if k != skip_key {
+        self.map.delete(k)
+        return
+      }
+    }
+  }
+}
+
+pub const class MemorySessionStore {
+  pub default_ttl: time.Duration
+  state: sync.Mutex(SessState)
+  cleanup_every: Int
+  max_entries: Int
+
+  pub fn initialize(
+    ttl: time.Duration = time.Duration.hours(24),
+    cleanup_every: Int = 1024,
+    max_entries: Int = 100000
+  ) {
+    if !ttl.is_positive() {
+      panic("MemorySessionStore: ttl must be positive")
+    }
+    self.default_ttl = ttl
+    self.state = sync.Mutex(SessState).new(SessState.new())
+    self.cleanup_every = if cleanup_every <= 0 { 1024 } else { cleanup_every }
+    self.max_entries = if max_entries <= 0 { 100000 } else { max_entries }
+  }
+
+  pub fn get(sid: String): String? | StoreError {
+    now = now_ms()
+    self.state.with (st): String? {
+      if e = st.map.get(sid) {
+        if e.expires_at <= now {
+          st.map.delete(sid)
+          return nil
+        }
+        return e.data
+      }
+      nil
+    }
+  }
+
+  pub fn set(sid: String, value: String, ttl: time.Duration): Void | StoreError {
+    if !ttl.is_positive() {
+      return StoreError { msg: "MemorySessionStore.set: ttl must be positive" }
+    }
+    now = now_ms()
+    ms = ttl.in_ms()
+    if ms <= 0 { ms = 1 }
+    if ms > max_window_ms { ms = max_window_ms }
+    ce = self.cleanup_every
+    me = self.max_entries
+    self.state.with (st) {
+      st.ops += 1
+      if st.ops >= ce {
+        st.ops = 0
+        st.prune(now)
+      }
+      if !st.map.has(sid) && st.map.size >= me {
+        st.prune(now)
+        if st.map.size >= me {
+          st.evict_one(sid)
+        }
+      }
+      st.map[sid] = SessEntry { data: value, expires_at: now + ms }
+    }
+    nil
+  }
+
+  pub fn delete(sid: String): Void | StoreError {
+    self.state.with (st) {
+      st.map.delete(sid)
+    }
+    nil
+  }
+
+  pub fn to_store: SessionStore {
+    ms = self
+    SessionStore.new(
+      self.default_ttl,
+      (sid: String): String? | StoreError { ms.get(sid) },
+      (sid: String, val: String, ttl: time.Duration): Void | StoreError { ms.set(sid, val, ttl) },
+      (sid: String): Void | StoreError { ms.delete(sid) }
+    )
+  }
+}
+
+pub const class Session {
+  pub store: SessionStore
+  pub cookie_name: String
+  pub store_key: String
+  pub path: String
+  pub domain: String?
+  pub http_only: Bool
+  pub secure: Bool
+  pub same_site: SameSite
+  pub skip_providers: Array(Provider)
+
+  pub fn initialize(
+    store: SessionStore? = nil,
+    self.cookie_name = "alumna_sid",
+    self.store_key = "session",
+    self.path = "/",
+    self.domain = nil,
+    self.http_only = true,
+    self.secure = true,
+    self.same_site = :lax,
+    skip_providers: Array(Provider) = [:internal, :local]
+  ) {
+    if same_site == :none && !secure {
+      panic("Session: same_site: :none requires secure: true")
+    }
+    self.store = store ?? SessionStore.memory()
+    skips: Array(Provider) = []
+    for p in skip_providers { skips.push(p) }
+    self.skip_providers = skips
+  }
+
+  pub fn rule(required: Bool = true): Rule {
+    sess = self
+    (ctx: Context): ServiceError? {
+      if ctx.method == :options || has_provider(sess.skip_providers, ctx.provider) {
+        return nil
+      }
+      ctx.store.delete(sess.store_key)
+      ctx.session_id = nil
+      hdr = ctx.headers.get("cookie") ?? ""
+      sid_opt = cookie_value(hdr, sess.cookie_name)
+      if sid = sid_opt {
+        if sid.size > 0 {
+          switch (sess.store.get_fn)(sid) {
+            case StoreError {
+              return ServiceError.internal("session store error")
+            }
+            case raw: String {
+              if rec = json_codec.decode_record(raw) {
+                ctx.store[sess.store_key] = rec
+                ctx.session_id = sid
+                return nil
+              } else _ {
+                _ = (sess.store.delete_fn)(sid)
+              }
+            }
+            case nil { }
+          }
+        }
+      }
+      if required {
+        return ServiceError.unauthorized("Invalid or expired session")
+      }
+      nil
+    }
+  }
+
+  pub fn start(ctx: Context, data: Record, ttl: time.Duration? = nil): String | ServiceError {
+    eff_ttl = ttl ?? self.store.default_ttl
+    if !eff_ttl.is_positive() {
+      return ServiceError.bad_request("session ttl must be positive")
+    }
+    sid = hex.encode(random.bytes(32))
+    payload = if s = json_codec.encode_record(data) { s } else _ {
+      return ServiceError.internal("failed to encode session data")
+    }
+    switch (self.store.set_fn)(sid, payload, eff_ttl) {
+      case StoreError { return ServiceError.internal("session store error") }
+      else { }
+    }
+    ctx.http.add_cookie(Cookie {
+      name: self.cookie_name,
+      value: sid,
+      max_age: eff_ttl.in_sec(),
+      path: self.path,
+      domain: self.domain,
+      http_only: self.http_only,
+      secure: self.secure,
+      same_site: self.same_site,
+    })
+    ctx.store[self.store_key] = data
+    ctx.session_id = sid
+    sid
+  }
+
+  pub fn stop(ctx: Context): Void | ServiceError {
+    sid = ctx.session_id ?? (cookie_value(ctx.headers.get("cookie") ?? "", self.cookie_name) ?? "")
+    if sid.size > 0 {
+      switch (self.store.delete_fn)(sid) {
+        case StoreError { return ServiceError.internal("session store error") }
+        else { }
+      }
+    }
+    ctx.http.add_cookie(Cookie {
+      name: self.cookie_name,
+      value: "",
+      max_age: 0,
+      path: self.path,
+      domain: self.domain,
+      http_only: self.http_only,
+      secure: self.secure,
+      same_site: self.same_site,
+    })
+    ctx.store.delete(self.store_key)
+    ctx.session_id = nil
+    nil
+  }
+
+  pub fn rotate(ctx: Context, data: Record, ttl: time.Duration? = nil): String | ServiceError {
+    old_sid = ctx.session_id ?? (cookie_value(ctx.headers.get("cookie") ?? "", self.cookie_name) ?? "")
+    ctx.store.delete(self.store_key)
+    ctx.session_id = nil
+    new_sid = self.start(ctx, data, ttl)?
+    if old_sid.size > 0 && old_sid != new_sid {
+      switch (self.store.delete_fn)(old_sid) {
+        case StoreError { return ServiceError.internal("session store error") }
+        else { }
+      }
+    }
+    new_sid
+  }
+}
+
+// ---- 8. JWT (HS256) ----
+
+const jwt_header_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+
+pub fn jwt_encode(payload: Record, secret: String): String | ServiceError {
+  if secret.size == 0 {
+    return ServiceError.internal("jwt secret must not be empty")
+  }
+  pjson = if s = json_codec.encode_record(payload) { s } else _ { return ServiceError.internal("jwt encode failed") }
+  pb64 = pjson.bytes.to_base64_url()
+  signing_input = "${jwt_header_b64}.${pb64}"
+  sig = crypto.hmac_sha256(secret.bytes, signing_input.bytes).to_base64_url()
+  "${signing_input}.${sig}"
+}
+
+fn claim_numeric_sec(claims: Record, key: String): Int? | ServiceError {
+  if !claims.has(key) {
+    return nil
+  }
+  if v = claims.get(key) {
+    switch v {
+      case n: Int { return n }
+      case f: Float64 {
+        if f.is_finite() {
+          return f.to_i()
+        }
+        return ServiceError.unauthorized("Invalid token claim '${key}'")
+      }
+      else { return ServiceError.unauthorized("Invalid token claim '${key}'") }
+    }
+  }
+  ServiceError.unauthorized("Invalid token claim '${key}'")
+}
+
+fn check_aud(claims: Record, expected: String): Bool {
+  if !claims.has("aud") {
+    return false
+  }
+  if v = claims.get("aud") {
+    switch v {
+      case s: String { return s == expected }
+      case arr: Array(AnyData) {
+        for item in arr {
+          switch item {
+            case s: String { if s == expected { return true } }
+            else { }
+          }
+        }
+        return false
+      }
+      else { return false }
+    }
+  }
+  false
+}
+
+pub fn jwt_verify(
+  token: String,
+  secret: String,
+  leeway: time.Duration = time.Duration.zero(),
+  iss: String? = nil,
+  aud: String? = nil
+): Record | ServiceError {
+  if secret.size == 0 {
+    return ServiceError.internal("jwt secret must not be empty")
+  }
+  if leeway.is_negative() {
+    return ServiceError.unauthorized("Invalid JWT leeway")
+  }
+  parts = token.split(".")
+  if parts.size != 3 {
+    return ServiceError.unauthorized("Malformed JWT")
+  }
+  h_b64 = parts[0]
+  p_b64 = parts[1]
+  s_b64 = parts[2]
+  if h_b64.size == 0 || p_b64.size == 0 || s_b64.size == 0 {
+    return ServiceError.unauthorized("Malformed JWT")
+  }
+  hb = if b = h_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Malformed JWT header") }
+  htxt = String.from_utf8(hb) ?? return ServiceError.unauthorized("Malformed JWT header")
+  hdr = if r = json_codec.decode_record(htxt) { r } else _ { return ServiceError.unauthorized("Malformed JWT header") }
+  alg = dig_str(hdr, "alg") ?? ""
+  if alg != "HS256" {
+    return ServiceError.unauthorized("Unsupported JWT algorithm")
+  }
+
+  signing_input = "${h_b64}.${p_b64}"
+  expected_sig = crypto.hmac_sha256(secret.bytes, signing_input.bytes)
+  got_sig = if b = s_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Malformed JWT signature") }
+  if !crypto.constant_time_eq(expected_sig, got_sig) {
+    return ServiceError.unauthorized("Invalid JWT signature")
+  }
+
+  pb = if b = p_b64.bytes.from_base64_url() { b } else _ { return ServiceError.unauthorized("Malformed JWT payload") }
+  ptxt = String.from_utf8(pb) ?? return ServiceError.unauthorized("Malformed JWT payload")
+  claims = if r = json_codec.decode_record(ptxt) { r } else _ { return ServiceError.unauthorized("Malformed JWT payload") }
+
+  now_sec = time.now().sec
+  lw = leeway.in_sec()
+  if exp_opt = claim_numeric_sec(claims, "exp")? {
+    if now_sec > exp_opt + lw {
+      return ServiceError.unauthorized("Token expired")
+    }
+  }
+  if nbf_opt = claim_numeric_sec(claims, "nbf")? {
+    if now_sec + lw < nbf_opt {
+      return ServiceError.unauthorized("Token not yet valid")
+    }
+  }
+  if iat_opt = claim_numeric_sec(claims, "iat")? {
+    if iat_opt > now_sec + lw {
+      return ServiceError.unauthorized("Token issued in the future")
+    }
+  }
+  if want_iss = iss {
+    if got_iss = dig_str(claims, "iss") {
+      if got_iss != want_iss {
+        return ServiceError.unauthorized("Invalid token issuer")
+      }
+    } else {
+      return ServiceError.unauthorized("Invalid token issuer")
+    }
+  }
+  if want_aud = aud {
+    if !check_aud(claims, want_aud) {
+      return ServiceError.unauthorized("Invalid token audience")
+    }
+  }
+  claims
+}
+
+pub fn jwt_rule(
+  secret: String,
+  store_key: String = "jwt",
+  header: String = "authorization",
+  scheme: String = "Bearer",
+  required: Bool = true,
+  skip_providers: Array(Provider) = [:internal, :local],
+  leeway: time.Duration = time.Duration.zero(),
+  iss: String? = nil,
+  aud: String? = nil
+): Rule {
+  if secret.size == 0 {
+    panic("alumna.jwt_rule: secret must not be empty")
+  }
+  if leeway.is_negative() {
+    panic("alumna.jwt_rule: leeway must be >= 0")
+  }
+  skips: Array(Provider) = []
+  for p in skip_providers { skips.push(p) }
+  scheme_prefix = if scheme.size > 0 { "${ascii_lower(scheme)} " } else { "" }
+
+  (ctx: Context): ServiceError? {
+    if ctx.method == :options || has_provider(skips, ctx.provider) {
+      return nil
+    }
+    ctx.store.delete(store_key)
+    raw = ctx.headers.get(header)
+    if hv = raw {
+      tok = if scheme_prefix.size > 0 {
+        if ascii_lower(hv).starts_with(scheme_prefix) {
+          hv[scheme_prefix.size..].strip()
+        } else {
+          ""
+        }
+      } else {
+        hv.strip()
+      }
+      if tok.size > 0 {
+        switch jwt_verify(tok, secret, leeway: leeway, iss: iss, aud: aud) {
+          case claims: Record {
+            ctx.store[store_key] = claims
+            return nil
+          }
+          case err: ServiceError {
+            return err
+          }
+        }
+      }
+    }
+    if required {
+      return ServiceError.unauthorized("Missing or invalid JWT")
+    }
+    nil
+  }
+}

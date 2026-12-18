@@ -1,0 +1,21 @@
+// Alumna Backend — single-import public facade.
+// Usage: `import alumna { App, Schema, Context, ServiceError }`
+
+pub import alumna.app { App, CompiledApp, MountedService, PeriodicJob, ServiceConfig }
+pub import alumna.cache { Cache, MemoryCache }
+pub import alumna.connections { Connections, MemoryConnections, PushSocket, ws_push_socket }
+pub import alumna.context { CallHandler, Context, Cookie, HeadersView, HttpOverrides, ParamsView, Phase, Provider, Result, SameSite, Scope, ascii_lower }
+pub import alumna.engine { BeforeOutcome, CompiledPipelines, MethodPipeline, Rule, RuleSet, ScopeSpec }
+pub import alumna.error { BuildError, ServiceError, StoreError }
+pub import alumna.formats { CustomFormat, FormatKind, check_format, is_email, is_object_id, is_url, is_uuid }
+pub import alumna.json_codec { CodecError }
+pub import alumna.mail { Mail, MailError, Mailer, MemoryMailer }
+pub import alumna.query { Op, Query, RawCondition, SortKey, TypedCondition }
+pub import alumna.router { ResolvedRoute, SerializerKind, decode_body, default_status_for, encode_record_for, encode_records_for, headers_view_from_http, http_verb_for, normalize_path, params_view_from_http, parse_ws_method, resolve_http_method, resolve_route_path, serializer_from_header, write_error_response, write_response }
+pub import alumna.rules { MemoryRateLimitStore, MemorySessionStore, RateHit, RateLimitStore, Session, SessionStore, cache, cookie_value, cors, jwt_encode, jwt_rule, jwt_verify, logger, rate_limit, timestamp, validate }
+pub import alumna.schema { FieldDescriptor, FieldError, FieldType, IndexDef, Method, Schema, matches_type }
+pub import alumna.service { MemoryService, Service }
+pub import alumna.sqlite { SqliteService }
+pub import alumna.testing { AppClient, AppResponse, RuleRunResult, SocketClient, build_ctx, run_adapter_suite, run_rule }
+pub import alumna.trust { IpAddr, IpCidr, TrustMode, parse_cidr, parse_ip, resolve_remote_ip }
+pub import alumna.types { AnyData, Record, clone_any, clone_record, dig, dig_array, dig_bool, dig_bytes, dig_float, dig_int, dig_record, dig_str, dig_time, empty_record }

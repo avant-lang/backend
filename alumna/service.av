@@ -1,0 +1,869 @@
+// Closure-erased `Service` handle (with single-method `with_*` override helpers
+// and non-CRUD `Service.action`), shared query/sort/projection helpers, and
+// thread-safe `MemoryService` with single-field & compound unique enforcement.
+
+import alumna.context { Context, Result }
+import alumna.error { ServiceError }
+import alumna.msgpack
+import alumna.query { Op, SortKey, TypedCondition }
+import alumna.schema { IndexDef, Method, Schema }
+import alumna.types { AnyData, Record, clone_record, dig, empty_record }
+import std.sync
+import std.time
+
+pub const class Service {
+  pub schema: Schema?
+  pub find_fn: fn(Context): Array(Record) | ServiceError
+  pub get_fn: fn(Context): Record? | ServiceError
+  pub create_fn: fn(Context): Record | ServiceError
+  pub update_fn: fn(Context): Record | ServiceError
+  pub patch_fn: fn(Context): Record | ServiceError
+  pub remove_fn: fn(Context): Void | ServiceError
+  pub create_indexes_fn: fn(): Void | ServiceError
+  pub close_fn: fn()
+
+  pub fn initialize(
+    self.schema,
+    self.find_fn,
+    self.get_fn,
+    self.create_fn,
+    self.update_fn,
+    self.patch_fn,
+    self.remove_fn,
+    self.create_indexes_fn,
+    close_fn: fn() =() { }
+  ) {
+    self.close_fn = close_fn
+  }
+
+  pub fn self.memory(schema: Schema? = nil): Service {
+    MemoryService.new(schema: schema).to_service()
+  }
+
+  // Non-CRUD action endpoint (e.g. /login, /logout, /health) with no backing store.
+  pub fn self.action(
+    on: Method = :create,
+    handler: fn(Context): Record | ServiceError = (ctx: Context): Record | ServiceError {
+      _ = ctx
+      empty_record()
+    }
+  ): Service {
+    not_allowed = ServiceError.method_not_allowed()
+    find_f = if on == :find {
+      (ctx: Context): Array(Record) | ServiceError {
+        rec = (handler)(ctx)?
+        [rec]
+      }
+    } else {
+      (ctx: Context): Array(Record) | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    get_f = if on == :get {
+      (ctx: Context): Record? | ServiceError { (handler)(ctx) }
+    } else {
+      (ctx: Context): Record? | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    create_f = if on == :create {
+      handler
+    } else {
+      (ctx: Context): Record | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    update_f = if on == :update {
+      handler
+    } else {
+      (ctx: Context): Record | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    patch_f = if on == :patch {
+      handler
+    } else {
+      (ctx: Context): Record | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    remove_f = if on == :remove {
+      (ctx: Context): Void | ServiceError {
+        _ = (handler)(ctx)?
+        nil
+      }
+    } else {
+      (ctx: Context): Void | ServiceError {
+        _ = ctx
+        not_allowed
+      }
+    }
+    Service.new(
+      nil,
+      find_f,
+      get_f,
+      create_f,
+      update_f,
+      patch_f,
+      remove_f,
+      (): Void | ServiceError { nil }
+    )
+  }
+
+  pub fn with_find(f: fn(Context): Array(Record) | ServiceError): Service {
+    Service.new(self.schema, f, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn with_get(f: fn(Context): Record? | ServiceError): Service {
+    Service.new(self.schema, self.find_fn, f, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn with_create(f: fn(Context): Record | ServiceError): Service {
+    Service.new(self.schema, self.find_fn, self.get_fn, f, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn with_update(f: fn(Context): Record | ServiceError): Service {
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, f, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn with_patch(f: fn(Context): Record | ServiceError): Service {
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, f, self.remove_fn, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn with_remove(f: fn(Context): Void | ServiceError): Service {
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, f, self.create_indexes_fn, self.close_fn)
+  }
+
+  pub fn create_indexes: Void | ServiceError {
+    (self.create_indexes_fn)()
+  }
+
+  pub fn close {
+    (self.close_fn)()
+  }
+
+  pub fn call_method(ctx: Context): Result | ServiceError {
+    switch ctx.method {
+      case find {
+        list = (self.find_fn)(ctx)?
+        return Result.many(list)
+      }
+      case get {
+        opt = (self.get_fn)(ctx)?
+        if rec = opt {
+          return Result.one(rec)
+        }
+        return ServiceError.not_found()
+      }
+      case create {
+        rec = (self.create_fn)(ctx)?
+        return Result.one(rec)
+      }
+      case update {
+        rec = (self.update_fn)(ctx)?
+        return Result.one(rec)
+      }
+      case patch {
+        rec = (self.patch_fn)(ctx)?
+        return Result.one(rec)
+      }
+      case remove {
+        (self.remove_fn)(ctx)?
+        return Result.none
+      }
+      case options {
+        return Result.none
+      }
+    }
+  }
+}
+
+// ---- Shared Value Comparison, Filtering, Sorting & Projection ----
+
+fn type_weight(v: AnyData): Int {
+  switch v {
+    case nil { 0 }
+    case Bool { 1 }
+    case Int { 2 }
+    case Float64 { 2 }
+    case String { 3 }
+    case time.Time { 3 }
+    case Array(AnyData) { 4 }
+    case Hash(String, AnyData) { 5 }
+    case Bytes { 6 }
+  }
+}
+
+fn any_to_f(v: AnyData): Float64 {
+  switch v {
+    case n: Int { n.to_f() }
+    case f: Float64 { f }
+    else { 0.0 }
+  }
+}
+
+fn any_to_str(v: AnyData): String {
+  switch v {
+    case s: String { s }
+    case t: time.Time { t.iso() }
+    else { "" }
+  }
+}
+
+pub fn cmp_any(a: AnyData, b: AnyData): Int {
+  wa = type_weight(a)
+  wb = type_weight(b)
+  if wa != wb {
+    return if wa < wb { -1 } else { 1 }
+  }
+  if wa == 0 {
+    return 0
+  }
+  if wa == 1 {
+    ba = switch a {
+      case x: Bool { if x { 1 } else { 0 } }
+      else { 0 }
+    }
+    bb = switch b {
+      case x: Bool { if x { 1 } else { 0 } }
+      else { 0 }
+    }
+    if ba < bb { return -1 }
+    if ba > bb { return 1 }
+    return 0
+  }
+  if wa == 2 {
+    switch a {
+      case ia: Int {
+        switch b {
+          case ib: Int {
+            if ia < ib { return -1 }
+            if ia > ib { return 1 }
+            return 0
+          }
+          else { }
+        }
+      }
+      else { }
+    }
+    fa = any_to_f(a)
+    fb = any_to_f(b)
+    if fa < fb { return -1 }
+    if fa > fb { return 1 }
+    return 0
+  }
+  if wa == 3 {
+    sa = any_to_str(a)
+    sb = any_to_str(b)
+    if sa < sb { return -1 }
+    if sa > sb { return 1 }
+    return 0
+  }
+  if wa == 6 {
+    ba = switch a {
+      case x: Bytes { x }
+      else { "".bytes }
+    }
+    bb = switch b {
+      case x: Bytes { x }
+      else { "".bytes }
+    }
+    n = if ba.size < bb.size { ba.size } else { bb.size }
+    for i in 0..n {
+      if ba[i] < bb[i] { return -1 }
+      if ba[i] > bb[i] { return 1 }
+    }
+    if ba.size < bb.size { return -1 }
+    if ba.size > bb.size { return 1 }
+    return 0
+  }
+  0
+}
+
+pub fn any_eq(a: AnyData, b: AnyData): Bool {
+  wa = type_weight(a)
+  wb = type_weight(b)
+  if wa != wb {
+    return false
+  }
+  if wa == 4 {
+    empty_a: Array(AnyData) = []
+    aa: Array(AnyData) = switch a {
+      case x: Array(AnyData) { x }
+      else { empty_a }
+    }
+    ab: Array(AnyData) = switch b {
+      case x: Array(AnyData) { x }
+      else { empty_a }
+    }
+    if aa.size != ab.size { return false }
+    for i in 0..aa.size {
+      if !any_eq(aa[i], ab[i]) { return false }
+    }
+    return true
+  }
+  if wa == 5 {
+    ha = switch a {
+      case x: Hash(String, AnyData) { x }
+      else { empty_record() }
+    }
+    hb = switch b {
+      case x: Hash(String, AnyData) { x }
+      else { empty_record() }
+    }
+    if ha.size != hb.size { return false }
+    for k in ha.keys() {
+      if !hb.has(k) { return false }
+      va: AnyData = if x = ha.get(k) { x } else { nil }
+      vb: AnyData = if x = hb.get(k) { x } else { nil }
+      if !any_eq(va, vb) { return false }
+    }
+    return true
+  }
+  cmp_any(a, b) == 0
+}
+
+fn ordering_comparable(a: AnyData, b: AnyData): Bool {
+  wa = type_weight(a)
+  wb = type_weight(b)
+  if wa != wb {
+    return false
+  }
+  wa == 2 || wa == 3 || wa == 6
+}
+
+fn match_single(val: AnyData, op: Op, target: AnyData): Bool {
+  switch op {
+    case eq { any_eq(val, target) }
+    case ne { !any_eq(val, target) }
+    case gt { ordering_comparable(val, target) && cmp_any(val, target) > 0 }
+    case gte { ordering_comparable(val, target) && cmp_any(val, target) >= 0 }
+    case lt { ordering_comparable(val, target) && cmp_any(val, target) < 0 }
+    case lte { ordering_comparable(val, target) && cmp_any(val, target) <= 0 }
+    case in_op {
+      switch target {
+        case list: Array(AnyData) {
+          for item in list {
+            if any_eq(val, item) { return true }
+          }
+          false
+        }
+        else { false }
+      }
+    }
+    case nin {
+      switch target {
+        case list: Array(AnyData) {
+          for item in list {
+            if any_eq(val, item) { return false }
+          }
+          true
+        }
+        else { true }
+      }
+    }
+  }
+}
+
+pub fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool {
+  val = dig(rec, field)
+  switch val {
+    case arr: Array(AnyData) {
+      if cond.op == :ne || cond.op == :nin {
+        for elem in arr {
+          if !match_single(elem, cond.op, cond.val) {
+            return false
+          }
+        }
+        return true
+      }
+      for elem in arr {
+        if match_single(elem, cond.op, cond.val) {
+          return true
+        }
+      }
+      false
+    }
+    else {
+      match_single(val, cond.op, cond.val)
+    }
+  }
+}
+
+fn cmp_records(a: Record, b: Record, sort_keys: Array(SortKey)): Int {
+  for sk in sort_keys {
+    va = dig(a, sk.field)
+    vb = dig(b, sk.field)
+    c = cmp_any(va, vb)
+    if c != 0 {
+      return if sk.dir < 0 { 0 - c } else { c }
+    }
+  }
+  0
+}
+
+pub fn sort_records(list: Array(Record), sort_keys: Array(SortKey)) {
+  if sort_keys.size == 0 || list.size <= 1 {
+    return
+  }
+  i = 1
+  while i < list.size {
+    key = list[i]
+    j = i - 1
+    while j >= 0 && cmp_records(list[j], key, sort_keys) > 0 {
+      list[j + 1] = list[j]
+      j -= 1
+    }
+    list[j + 1] = key
+    i += 1
+  }
+}
+
+pub fn project_record(rec: Record, fields: Array(String)): Record {
+  if fields.size == 0 {
+    return rec
+  }
+  out = empty_record()
+  if id = rec.get("id") {
+    out["id"] = id
+  }
+  for f in fields {
+    if rec.has(f) {
+      if v = rec.get(f) {
+        out[f] = v
+      } else {
+        out[f] = nil
+      }
+    }
+  }
+  out
+}
+
+pub fn paginate_and_project(
+  list: Array(Record),
+  skip_opt: Int?,
+  limit_opt: Int?,
+  select_fields: Array(String)
+): Array(Record) {
+  start = skip_opt ?? 0
+  if start >= list.size {
+    return []
+  }
+  stop = if lim = limit_opt {
+    e = start + lim
+    if e < list.size { e } else { list.size }
+  } else {
+    list.size
+  }
+  out: Array(Record) = []
+  for i in start..stop {
+    out.push(project_record(list[i], select_fields))
+  }
+  out
+}
+
+// ---- Unique Constraints (Single-field & Compound) ----
+
+pub const class UniqueSpec {
+  pub fields: Array(String)
+  pub partial: Bool
+
+  pub fn initialize(self.fields, self.partial) {
+  }
+}
+
+pub fn collect_unique_specs(schema: Schema?): Array(UniqueSpec) {
+  out: Array(UniqueSpec) = []
+  if sc = schema {
+    for uf in sc.unique_fields {
+      out.push(UniqueSpec.new([uf], true))
+    }
+    for idx in sc.indexes {
+      if idx.unique && idx.fields.size > 0 {
+        out.push(UniqueSpec.new(idx.fields, idx.partial))
+      }
+    }
+  }
+  out
+}
+
+fn is_nil_any(v: AnyData): Bool {
+  switch v {
+    case nil { true }
+    else { false }
+  }
+}
+
+// Checks whether candidate matches an existing record on any unique constraint.
+// Returns the conflicting field label (e.g. "email" or "org,slug"), or nil.
+pub fn check_unique_conflict(specs: Array(UniqueSpec), candidate: Record, existing: Record): String? {
+  for spec in specs {
+    all_match = true
+    any_nil = false
+    for f in spec.fields {
+      cv = dig(candidate, f)
+      if is_nil_any(cv) {
+        any_nil = true
+        break
+      }
+      ev = dig(existing, f)
+      if is_nil_any(ev) || !any_eq(cv, ev) {
+        all_match = false
+        break
+      }
+    }
+    if !any_nil && all_match {
+      return spec.fields.join(",")
+    }
+  }
+  nil
+}
+
+// ---- MemoryService ----
+
+struct MemOpResult {
+  pub ok: Bool
+  pub data: Bytes
+  pub err_status: Int = 0
+  pub err_msg: String = ""
+  pub err_field: String = ""
+}
+
+struct DupCheckResult {
+  pub dup: String? = nil
+  pub err_status: Int = 0
+  pub err_msg: String = ""
+}
+
+class MemState {
+  pub next_id: Int = 1
+  pub store: Hash(String, Bytes) = Hash(String, Bytes).new()
+
+  pub fn initialize {
+  }
+
+  pub fn check_uniques(specs: Array(UniqueSpec), cand_bs: Bytes, exclude_id: String): DupCheckResult {
+    if specs.size == 0 {
+      return DupCheckResult { }
+    }
+    candidate = if r = msgpack.decode_record(cand_bs) {
+      r
+    } else e {
+      return DupCheckResult { err_status: 400, err_msg: e.message() }
+    }
+    for k in self.store.keys() {
+      if k == exclude_id {
+        continue
+      }
+      if bs = self.store.get(k) {
+        existing = if er = msgpack.decode_record(bs) {
+          er
+        } else _ {
+          return DupCheckResult { err_status: 500, err_msg: "failed to decode stored record" }
+        }
+        for spec in specs {
+          all_match = true
+          any_nil = false
+          for f in spec.fields {
+            cv = dig(candidate, f)
+            if is_nil_any(cv) {
+              any_nil = true
+              break
+            }
+            ev = dig(existing, f)
+            if is_nil_any(ev) || !any_eq(cv, ev) {
+              all_match = false
+              break
+            }
+          }
+          if !any_nil && all_match {
+            return DupCheckResult { dup: spec.fields.join(",") }
+          }
+        }
+      }
+    }
+    DupCheckResult { }
+  }
+
+  pub fn pack_all: Bytes {
+    buf = Buf.new(256)
+    for k in self.store.keys() {
+      if bs = self.store.get(k) {
+        n = bs.size
+        buf.push_byte((n >> 24) & 0xFF)
+        buf.push_byte((n >> 16) & 0xFF)
+        buf.push_byte((n >> 8) & 0xFF)
+        buf.push_byte(n & 0xFF)
+        buf.push_bytes(bs)
+      }
+    }
+    buf.to_bytes()
+  }
+}
+
+fn unpack_all(packed: Bytes): Array(Record) {
+  out: Array(Record) = []
+  off = 0
+  total = packed.size
+  while off + 4 <= total {
+    n = (packed[off] << 24) | (packed[off + 1] << 16) | (packed[off + 2] << 8) | packed[off + 3]
+    off += 4
+    if n < 0 || off + n > total {
+      break
+    }
+    if rec = msgpack.decode_record(packed.slice(off, off + n)) {
+      out.push(rec)
+    } else _ { }
+    off += n
+  }
+  out
+}
+
+fn mem_err(r: MemOpResult): ServiceError {
+  if r.err_status == 404 {
+    return ServiceError.not_found(r.err_msg)
+  }
+  if r.err_status == 422 {
+    det: Record = if r.err_field.size > 0 { [r.err_field: "already taken"] } else { empty_record() }
+    return ServiceError.unprocessable(r.err_msg, details: det)
+  }
+  if r.err_status == 400 {
+    return ServiceError.bad_request(r.err_msg)
+  }
+  ServiceError.internal(r.err_msg)
+}
+
+pub const class MemoryService {
+  pub schema: Schema?
+  unique_specs: Array(UniqueSpec)
+  state: sync.Mutex(MemState)
+
+  pub fn initialize(schema: Schema? = nil) {
+    self.schema = schema
+    self.unique_specs = collect_unique_specs(schema)
+    self.state = sync.Mutex(MemState).new(MemState.new())
+  }
+
+  pub fn find(ctx: Context): Array(Record) | ServiceError {
+    q = ctx.query()
+    filters = q.typed_filters(self.schema)?
+    packed = self.state.with (st): Bytes { st.pack_all() }
+    all = unpack_all(packed)
+
+    matched: Array(Record) = []
+    fkeys = filters.keys()
+    for rec in all {
+      ok = true
+      for fk in fkeys {
+        conds = filters.get(fk) ?? []
+        for cond in conds {
+          if !matches_condition(rec, fk, cond) {
+            ok = false
+            break
+          }
+        }
+        if !ok {
+          break
+        }
+      }
+      if ok {
+        matched.push(rec)
+      }
+    }
+
+    sort_records(matched, q.sort)
+    paginate_and_project(matched, q.skip, q.limit, q.select)
+  }
+
+  pub fn get(ctx: Context): Record? | ServiceError {
+    if id = ctx.id {
+      bs_opt = self.state.with (st): Bytes? { st.store.get(id) }
+      if bs = bs_opt {
+        if rec = msgpack.decode_record(bs) {
+          return rec
+        } else _ {
+          return ServiceError.internal("failed to decode stored record")
+        }
+      }
+      return nil
+    }
+    ServiceError.bad_request("missing resource id")
+  }
+
+  pub fn create(ctx: Context): Record | ServiceError {
+    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
+    res = self.state.with (st): MemOpResult {
+      cand = if r = msgpack.decode_record(raw_in) {
+        r
+      } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      dchk = st.check_uniques(self.unique_specs, raw_in, "")
+      if dchk.err_status != 0 {
+        return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+      }
+      id = "${st.next_id}"
+      cand["id"] = id
+      enc = if b = msgpack.encode_record(cand) { b } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      st.next_id += 1
+      st.store[id] = enc
+      MemOpResult { ok: true, data: enc }
+    }
+    if !res.ok {
+      return mem_err(res)
+    }
+    if rec = msgpack.decode_record(res.data) {
+      return rec
+    } else _ {
+      return ServiceError.internal("failed to decode created record")
+    }
+  }
+
+  pub fn update(ctx: Context): Record | ServiceError {
+    id = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
+    res = self.state.with (st): MemOpResult {
+      if !st.store.has(id) {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
+      }
+      cand = if r = msgpack.decode_record(raw_in) {
+        r
+      } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      dchk = st.check_uniques(self.unique_specs, raw_in, id)
+      if dchk.err_status != 0 {
+        return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+      }
+      if dup = dchk.dup {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+      }
+      cand["id"] = id
+      enc = if b = msgpack.encode_record(cand) { b } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      st.store[id] = enc
+      MemOpResult { ok: true, data: enc }
+    }
+    if !res.ok {
+      return mem_err(res)
+    }
+    if rec = msgpack.decode_record(res.data) {
+      return rec
+    } else _ {
+      return ServiceError.internal("failed to decode updated record")
+    }
+  }
+
+  pub fn patch(ctx: Context): Record | ServiceError {
+    id = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    raw_delta = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
+    res = self.state.with (st): MemOpResult {
+      if existing_bs = st.store.get(id) {
+        merged = if r = msgpack.decode_record(existing_bs) {
+          r
+        } else _ {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 500, err_msg: "failed to decode stored record" }
+        }
+        delta = if r = msgpack.decode_record(raw_delta) {
+          r
+        } else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+        }
+        if unset_v = delta.get("$unset") {
+          switch unset_v {
+            case uh: Hash(String, AnyData) {
+              for uk in uh.keys() {
+                if uk != "id" {
+                  merged.delete(uk)
+                }
+              }
+            }
+            else { }
+          }
+        }
+        for k in delta.keys() {
+          if k == "id" || k == "$unset" {
+            continue
+          }
+          if v = delta.get(k) {
+            merged[k] = v
+          } else {
+            merged[k] = nil
+          }
+        }
+        merged["id"] = id
+        enc = if b = msgpack.encode_record(merged) { b } else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+        }
+        dchk = st.check_uniques(self.unique_specs, enc, id)
+        if dchk.err_status != 0 {
+          return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+        }
+        if dup = dchk.dup {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+        }
+        st.store[id] = enc
+        return MemOpResult { ok: true, data: enc }
+      }
+      MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
+    }
+    if !res.ok {
+      return mem_err(res)
+    }
+    if rec = msgpack.decode_record(res.data) {
+      return rec
+    } else _ {
+      return ServiceError.internal("failed to decode patched record")
+    }
+  }
+
+  pub fn remove(ctx: Context): Void | ServiceError {
+    id = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    removed = self.state.with (st): Bool {
+      if st.store.has(id) {
+        st.store.delete(id)
+        return true
+      }
+      false
+    }
+    if !removed {
+      return ServiceError.not_found()
+    }
+    nil
+  }
+
+  pub fn create_indexes: Void | ServiceError {
+    nil
+  }
+
+  pub fn to_service: Service {
+    m = self
+    Service.new(
+      self.schema,
+      (ctx: Context): Array(Record) | ServiceError { m.find(ctx) },
+      (ctx: Context): Record? | ServiceError { m.get(ctx) },
+      (ctx: Context): Record | ServiceError { m.create(ctx) },
+      (ctx: Context): Record | ServiceError { m.update(ctx) },
+      (ctx: Context): Record | ServiceError { m.patch(ctx) },
+      (ctx: Context): Void | ServiceError { m.remove(ctx) },
+      (): Void | ServiceError { m.create_indexes() }
+    )
+  }
+}

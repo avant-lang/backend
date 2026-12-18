@@ -1,0 +1,257 @@
+// WebSocket PushSocket, pluggable `Connections` handle, and thread-safe
+// `MemoryConnections` with lock-free snapshot fan-out.
+
+import std.http
+import std.sync
+
+pub const class PushSocket {
+  pub send_text_fn: fn(String)
+  pub send_bytes_fn: fn(Bytes)
+  pub close_fn: fn()
+
+  pub fn initialize(self.send_text_fn, self.send_bytes_fn, self.close_fn) {
+  }
+
+  pub fn send_text(payload: String) {
+    (self.send_text_fn)(payload)
+  }
+
+  pub fn send_bytes(payload: Bytes) {
+    (self.send_bytes_fn)(payload)
+  }
+
+  pub fn close {
+    (self.close_fn)()
+  }
+}
+
+pub fn ws_push_socket(sender: http.WsSender): PushSocket {
+  PushSocket.new(
+    (payload: String) { _ = sender.send_text(payload) },
+    (payload: Bytes) { _ = sender.send_bytes(payload) },
+    () { _ = sender.close() }
+  )
+}
+
+pub const class Connections {
+  pub register_fn: fn(String, PushSocket)
+  pub unregister_fn: fn(String)
+  pub watch_fn: fn(String, String)
+  pub unwatch_fn: fn(String, String)
+  pub count_fn: fn(): Int
+  pub send_fn: fn(String, String): Bool
+  pub send_bytes_fn: fn(String, Bytes): Bool
+  pub send_topic_fn: fn(String, String): Int
+  pub close_all_fn: fn()
+
+  pub fn initialize(
+    self.register_fn,
+    self.unregister_fn,
+    self.watch_fn,
+    self.unwatch_fn,
+    self.count_fn,
+    self.send_fn,
+    self.send_bytes_fn,
+    self.send_topic_fn,
+    self.close_all_fn
+  ) {
+  }
+
+  pub fn self.memory: Connections {
+    MemoryConnections.new().to_connections()
+  }
+
+  pub fn register(id: String, sock: PushSocket) { (self.register_fn)(id, sock) }
+  pub fn unregister(id: String) { (self.unregister_fn)(id) }
+  pub fn watch(id: String, topic: String) { (self.watch_fn)(id, topic) }
+  pub fn unwatch(id: String, topic: String) { (self.unwatch_fn)(id, topic) }
+  pub fn count: Int { (self.count_fn)() }
+  pub fn send(id: String, payload: String): Bool { (self.send_fn)(id, payload) }
+  pub fn send_bytes(id: String, payload: Bytes): Bool { (self.send_bytes_fn)(id, payload) }
+  pub fn send_topic(topic: String, payload: String): Int { (self.send_topic_fn)(topic, payload) }
+  pub fn close_all { (self.close_all_fn)() }
+}
+
+class ConnState {
+  pub sockets: Hash(String, PushSocket) = Hash(String, PushSocket).new()
+  pub topics: Hash(String, Array(String)) = Hash(String, Array(String)).new()
+  pub conn_topics: Hash(String, Array(String)) = Hash(String, Array(String)).new()
+
+  pub fn initialize {
+  }
+
+  pub fn unregister_id(id: String) {
+    self.sockets.delete(id)
+    if ts = self.conn_topics.get(id) {
+      for topic in ts {
+        if members = self.topics.get(topic) {
+          kept: Array(String) = []
+          for x in members {
+            if x != id { kept.push(x) }
+          }
+          if kept.size == 0 {
+            self.topics.delete(topic)
+          } else {
+            self.topics[topic] = kept
+          }
+        }
+      }
+      self.conn_topics.delete(id)
+    }
+  }
+
+  pub fn watch_id(id: String, topic: String) {
+    if !self.sockets.has(id) {
+      return
+    }
+    members = self.topics.get(topic) ?? []
+    found_m = false
+    for x in members {
+      if x == id { found_m = true }
+    }
+    if !found_m {
+      members.push(id)
+      self.topics[topic] = members
+    }
+    ct = self.conn_topics.get(id) ?? []
+    found_t = false
+    for x in ct {
+      if x == topic { found_t = true }
+    }
+    if !found_t {
+      ct.push(topic)
+      self.conn_topics[id] = ct
+    }
+  }
+
+  pub fn unwatch_id(id: String, topic: String) {
+    if members = self.topics.get(topic) {
+      kept: Array(String) = []
+      for x in members {
+        if x != id { kept.push(x) }
+      }
+      if kept.size == 0 {
+        self.topics.delete(topic)
+      } else {
+        self.topics[topic] = kept
+      }
+    }
+    if ct = self.conn_topics.get(id) {
+      kept: Array(String) = []
+      for x in ct {
+        if x != topic { kept.push(x) }
+      }
+      if kept.size == 0 {
+        self.conn_topics.delete(id)
+      } else {
+        self.conn_topics[id] = kept
+      }
+    }
+  }
+}
+
+pub const class MemoryConnections {
+  state: sync.Mutex(ConnState)
+
+  pub fn initialize {
+    self.state = sync.Mutex(ConnState).new(ConnState.new())
+  }
+
+  pub fn register(id: String, sock: PushSocket) {
+    self.state.with (st) {
+      st.sockets[id] = sock
+    }
+  }
+
+  pub fn unregister(id: String) {
+    self.state.with (st) {
+      st.unregister_id(id)
+    }
+  }
+
+  pub fn watch(id: String, topic: String) {
+    self.state.with (st) {
+      st.watch_id(id, topic)
+    }
+  }
+
+  pub fn unwatch(id: String, topic: String) {
+    self.state.with (st) {
+      st.unwatch_id(id, topic)
+    }
+  }
+
+  pub fn count: Int {
+    self.state.with (st): Int { st.sockets.size }
+  }
+
+  pub fn send(id: String, payload: String): Bool {
+    sock = self.state.with (st): PushSocket? { st.sockets.get(id) }
+    if s = sock {
+      s.send_text(payload)
+      return true
+    }
+    false
+  }
+
+  pub fn send_bytes(id: String, payload: Bytes): Bool {
+    sock = self.state.with (st): PushSocket? { st.sockets.get(id) }
+    if s = sock {
+      s.send_bytes(payload)
+      return true
+    }
+    false
+  }
+
+  pub fn send_topic(topic: String, payload: String): Int {
+    // Snapshot PushSockets under one lock acquisition, then fan out lock-free.
+    targets = self.state.with (st): Array(PushSocket) {
+      out: Array(PushSocket) = []
+      if members = st.topics.get(topic) {
+        for id in members {
+          if s = st.sockets.get(id) {
+            out.push(s)
+          }
+        }
+      }
+      out
+    }
+    for s in targets {
+      s.send_text(payload)
+    }
+    targets.size
+  }
+
+  pub fn close_all {
+    targets = self.state.with (st): Array(PushSocket) {
+      out: Array(PushSocket) = []
+      for k in st.sockets.keys() {
+        if s = st.sockets.get(k) {
+          out.push(s)
+        }
+      }
+      st.sockets.clear()
+      st.topics.clear()
+      st.conn_topics.clear()
+      out
+    }
+    for s in targets {
+      s.close()
+    }
+  }
+
+  pub fn to_connections: Connections {
+    mc = self
+    Connections.new(
+      (id: String, s: PushSocket) { mc.register(id, s) },
+      (id: String) { mc.unregister(id) },
+      (id: String, t: String) { mc.watch(id, t) },
+      (id: String, t: String) { mc.unwatch(id, t) },
+      (): Int { mc.count() },
+      (id: String, p: String): Bool { mc.send(id, p) },
+      (id: String, p: Bytes): Bool { mc.send_bytes(id, p) },
+      (t: String, p: String): Int { mc.send_topic(t, p) },
+      () { mc.close_all() }
+    )
+  }
+}

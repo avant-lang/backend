@@ -1,0 +1,854 @@
+// Declarative immutable Schema DSL and strict validator for Alumna services.
+// Schema.new() returns an immutable `const class Schema` directly; every field
+// and index method returns a new Schema, so schemas are thread-safe without a
+// separate builder/build step.
+
+import alumna.formats { CustomFormat, FormatKind, check_format }
+import alumna.msgpack
+import alumna.types { AnyData, Record, clone_any }
+import std.regex
+import std.time
+
+pub enum Method {
+  find
+  get
+  create
+  update
+  patch
+  remove
+  options
+
+  pub fn is_read: Bool {
+    self == :find || self == :get
+  }
+
+  pub fn is_write: Bool {
+    self == :create || self == :update || self == :patch
+  }
+
+  pub fn is_mutate: Bool {
+    self == :create || self == :update || self == :patch || self == :remove
+  }
+
+  pub fn to_s: String {
+    switch self {
+      case find { "find" }
+      case get { "get" }
+      case create { "create" }
+      case update { "update" }
+      case patch { "patch" }
+      case remove { "remove" }
+      case options { "options" }
+    }
+  }
+}
+
+pub enum FieldType {
+  str
+  int
+  float
+  bool
+  time
+  bytes
+  any
+  hash
+  array
+
+  pub fn label: String {
+    switch self {
+      case str { "String" }
+      case int { "Int" }
+      case float { "Float64" }
+      case bool { "Bool" }
+      case time { "Time" }
+      case bytes { "Bytes" }
+      case any { "Any" }
+      case hash { "Hash" }
+      case array { "Array" }
+    }
+  }
+}
+
+pub struct FieldError {
+  pub field: String
+  pub msg: String
+}
+
+pub const class IndexDef {
+  pub fields: Array(String)
+  pub unique: Bool
+  pub partial: Bool
+
+  pub fn initialize(self.fields, self.unique, self.partial) {
+  }
+}
+
+pub const class FieldDescriptor {
+  pub name: String
+  pub kind: FieldType
+  pub required: Bool
+  pub nullable: Bool
+  pub unique: Bool
+  pub indexed: Bool
+  pub partial: Bool
+  pub read_only: Bool
+  pub required_on: Array(Method)
+  pub has_required_on: Bool
+  pub min_length: Int
+  pub max_length: Int
+  pub min_val: Float64?
+  pub max_val: Float64?
+  pub one_of: Array(String)
+  pub pattern: String?
+  pub format: FormatKind
+  pub custom_format: CustomFormat?
+  pub sub_schema: Schema?
+  pub element_type: FieldType?
+  pub default_fn: (fn(): AnyData)?
+
+  pub fn initialize(
+    self.name,
+    self.kind,
+    self.required,
+    self.nullable,
+    self.unique,
+    self.indexed,
+    self.partial,
+    self.read_only,
+    self.required_on,
+    self.has_required_on,
+    self.min_length,
+    self.max_length,
+    self.min_val,
+    self.max_val,
+    self.one_of,
+    self.pattern,
+    self.format,
+    self.custom_format,
+    self.sub_schema,
+    self.element_type,
+    self.default_fn
+  ) {
+  }
+
+  pub fn is_required_for(method: Method): Bool {
+    if self.has_required_on {
+      for m in self.required_on {
+        if m == method {
+          return true
+        }
+      }
+      return false
+    }
+    if method == :patch {
+      return false
+    }
+    self.required
+  }
+
+  pub fn blocks_unset: Bool {
+    if self.has_required_on {
+      return self.is_required_for(:update) || self.is_required_for(:patch)
+    }
+    self.required
+  }
+}
+
+fn make_default_fn(static_val: AnyData?, dyn_fn: (fn(): AnyData)?): (fn(): AnyData)? {
+  if f = dyn_fn {
+    return f
+  }
+  if v = static_val {
+    switch v {
+      case t: time.Time { return (): AnyData { t } }
+      else { }
+    }
+    if encoded = msgpack.encode_any(v) {
+      return (): AnyData {
+        switch msgpack.decode_any(encoded) {
+          case b: Bool { b }
+          case n: Int { n }
+          case f: Float64 { f }
+          case s: String { s }
+          case t: time.Time { t }
+          case bs: Bytes { bs }
+          case a: Array(AnyData) { a }
+          case h: Hash(String, AnyData) { h }
+          else { nil }
+        }
+      }
+    } else e {
+      panic("Schema static default cannot be encoded: ${e.message()}")
+    }
+  }
+  nil
+}
+
+fn collect_index_paths(fields: Array(FieldDescriptor), prefix: String, uniques: Array(String), indexeds: Array(String)) {
+  for f in fields {
+    p = join_path(prefix, f.name)
+    if f.unique {
+      uniques.push(p)
+    }
+    if f.indexed {
+      indexeds.push(p)
+    }
+    if sub = f.sub_schema, f.kind == :hash {
+      collect_index_paths(sub.fields, p, uniques, indexeds)
+    }
+  }
+}
+
+fn make_schema(fields: Array(FieldDescriptor), strict: Bool, indexes: Array(IndexDef)): Schema {
+  uniques: Array(String) = []
+  indexeds: Array(String) = []
+  collect_index_paths(fields, "", uniques, indexeds)
+  Schema.new(strict: strict, fields: fields, indexes: indexes, unique_fields: uniques, indexed_fields: indexeds)
+}
+
+pub const class Schema {
+  pub fields: Array(FieldDescriptor)
+  pub strict: Bool
+  pub indexes: Array(IndexDef)
+  pub unique_fields: Array(String)
+  pub indexed_fields: Array(String)
+
+  pub fn initialize(
+    self.strict = true,
+    self.fields = [],
+    self.indexes = [],
+    self.unique_fields = [],
+    self.indexed_fields = []
+  ) {
+  }
+
+  pub fn field(
+    name: String,
+    kind: FieldType,
+    required: Bool = true,
+    nullable: Bool = false,
+    unique: Bool = false,
+    indexed: Bool = false,
+    partial: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min_length: Int = -1,
+    max_length: Int = -1,
+    min: Float64? = nil,
+    max: Float64? = nil,
+    one_of: Array(String) = [],
+    pattern: String? = nil,
+    format: FormatKind = :none,
+    custom_format: CustomFormat? = nil,
+    sub_schema: Schema? = nil,
+    element_type: FieldType? = nil,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    if partial && !unique {
+      panic("Schema field '${name}': partial requires unique: true")
+    }
+    if pat = pattern {
+      if rx = regex.Regex.compile(pat) {
+        rx.close()
+      } else e {
+        panic("Schema field '${name}': invalid pattern '${pat}': ${e.message}")
+      }
+    }
+    next_fields: Array(FieldDescriptor) = []
+    for existing in self.fields {
+      if existing.name == name {
+        panic("Schema field '${name}': duplicate field definition")
+      }
+      next_fields.push(existing)
+    }
+    dfn = make_default_fn(default, default_fn)
+    next_fields.push(FieldDescriptor.new(
+      name, kind, required, nullable, unique, indexed, partial, read_only,
+      required_on, required_on.size > 0, min_length, max_length,
+      min, max, one_of, pattern,
+      format, custom_format, sub_schema, element_type, dfn
+    ))
+    make_schema(next_fields, self.strict, self.indexes)
+  }
+
+  pub fn str(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    unique: Bool = false,
+    indexed: Bool = false,
+    partial: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min_length: Int = -1,
+    max_length: Int = -1,
+    one_of: Array(String) = [],
+    pattern: String? = nil,
+    format: FormatKind = :none,
+    custom_format: CustomFormat? = nil,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :str,
+      required: required, nullable: nullable, unique: unique, indexed: indexed,
+      partial: partial, read_only: read_only, required_on: required_on,
+      min_length: min_length, max_length: max_length, one_of: one_of,
+      pattern: pattern, format: format, custom_format: custom_format,
+      default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn int(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    unique: Bool = false,
+    indexed: Bool = false,
+    partial: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min: Float64? = nil,
+    max: Float64? = nil,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :int,
+      required: required, nullable: nullable, unique: unique, indexed: indexed,
+      partial: partial, read_only: read_only, required_on: required_on,
+      min: min, max: max, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn float(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    unique: Bool = false,
+    indexed: Bool = false,
+    partial: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min: Float64? = nil,
+    max: Float64? = nil,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :float,
+      required: required, nullable: nullable, unique: unique, indexed: indexed,
+      partial: partial, read_only: read_only, required_on: required_on,
+      min: min, max: max, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn bool(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    indexed: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :bool,
+      required: required, nullable: nullable, indexed: indexed,
+      read_only: read_only, required_on: required_on,
+      default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn time(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    indexed: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :time,
+      required: required, nullable: nullable, indexed: indexed,
+      read_only: read_only, required_on: required_on,
+      default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn bytes(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :bytes,
+      required: required, nullable: nullable, read_only: read_only,
+      required_on: required_on, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn any(
+    name: String,
+    required: Bool = true,
+    nullable: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :any,
+      required: required, nullable: nullable, read_only: read_only,
+      required_on: required_on, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn hash(
+    name: String,
+    sub: Schema? = nil,
+    required: Bool = true,
+    nullable: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :hash,
+      required: required, nullable: nullable, read_only: read_only,
+      required_on: required_on, sub_schema: sub,
+      default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn array_of(
+    name: String,
+    of: FieldType,
+    required: Bool = true,
+    nullable: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min_length: Int = -1,
+    max_length: Int = -1,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :array,
+      required: required, nullable: nullable, read_only: read_only,
+      required_on: required_on, min_length: min_length, max_length: max_length,
+      element_type: of, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn array_schema(
+    name: String,
+    sub: Schema,
+    required: Bool = true,
+    nullable: Bool = false,
+    read_only: Bool = false,
+    required_on: Array(Method) = [],
+    min_length: Int = -1,
+    max_length: Int = -1,
+    default: AnyData? = nil,
+    default_fn: (fn(): AnyData)? = nil
+  ): Schema {
+    self.field(
+      name, :array,
+      required: required, nullable: nullable, read_only: read_only,
+      required_on: required_on, min_length: min_length, max_length: max_length,
+      sub_schema: sub, default: default, default_fn: default_fn
+    )
+  }
+
+  pub fn index(field_name: String, unique: Bool = false, partial: Bool = false): Schema {
+    self.index([field_name], unique: unique, partial: partial)
+  }
+
+  pub fn index(fields: Array(String), unique: Bool = false, partial: Bool = false): Schema {
+    if partial && !unique {
+      panic("Schema index: partial requires unique: true")
+    }
+    if fields.size == 0 {
+      panic("Schema index: fields must not be empty")
+    }
+    next_idx: Array(IndexDef) = []
+    for idx in self.indexes {
+      next_idx.push(idx)
+    }
+    next_idx.push(IndexDef.new(fields, unique, partial))
+    make_schema(self.fields, self.strict, next_idx)
+  }
+
+  pub fn field_by_name(name: String): FieldDescriptor? {
+    for f in self.fields {
+      if f.name == name {
+        return f
+      }
+    }
+    nil
+  }
+
+  pub fn find_field(path: String): FieldDescriptor? {
+    segs = path.split(".")
+    cur: Schema = self
+    last_fd: FieldDescriptor? = nil
+    i = 0
+    while i < segs.size {
+      seg = strip_bracket(segs[i])
+      if fd = cur.field_by_name(seg) {
+        last_fd = fd
+        if i + 1 < segs.size {
+          if sub = fd.sub_schema {
+            cur = sub
+          } else {
+            return nil
+          }
+        }
+      } else {
+        return nil
+      }
+      i += 1
+    }
+    last_fd
+  }
+
+  pub fn validate(data: Record, method: Method): Array(FieldError) {
+    errs: Array(FieldError) = []
+    self.validate_into(data, method, "", true, errs)
+    errs
+  }
+
+  fn validate_into(data: Record, method: Method, prefix: String, is_root: Bool, errs: Array(FieldError)) {
+    if self.strict {
+      for k in data.keys() {
+        if is_root && k == "$unset" && method == :patch {
+          continue
+        }
+        if _ = self.field_by_name(k) {
+          continue
+        }
+        errs.push(FieldError { field: join_path(prefix, k), msg: "unknown field" })
+      }
+    }
+    if is_root && method == :patch && data.has("$unset") {
+      if uval = data.get("$unset") {
+        switch uval {
+          case uh: Hash(String, AnyData) {
+            for uk in uh.keys() {
+              if uf = self.field_by_name(uk) {
+                if uf.read_only {
+                  errs.push(FieldError { field: join_path(prefix, uk), msg: "field is read-only" })
+                } else if uf.blocks_unset() {
+                  errs.push(FieldError { field: join_path(prefix, uk), msg: "cannot unset required field" })
+                }
+              } else if self.strict {
+                errs.push(FieldError { field: join_path(prefix, uk), msg: "unknown field" })
+              }
+            }
+          }
+          else {
+            errs.push(FieldError { field: "$unset", msg: "must be Hash" })
+          }
+        }
+      } else {
+        errs.push(FieldError { field: "$unset", msg: "must be Hash" })
+      }
+    }
+
+    for f in self.fields {
+      fpath = join_path(prefix, f.name)
+
+      // 1. Read-only rejection on write methods (before default injection)
+      if f.read_only && method.is_write() {
+        if data.has(f.name) {
+          errs.push(FieldError { field: fpath, msg: "is read-only" })
+        } else if method == :create {
+          if dfn = f.default_fn {
+            data[f.name] = clone_any((dfn)())
+          }
+        }
+        continue
+      }
+
+      // 2. Default injection on :create
+      if method == :create && !data.has(f.name) {
+        if dfn = f.default_fn {
+          data[f.name] = clone_any((dfn)())
+        }
+      }
+
+      // 3. Presence check
+      if !data.has(f.name) {
+        if f.is_required_for(method) {
+          errs.push(FieldError { field: fpath, msg: "is required" })
+        }
+        continue
+      }
+
+      // 4. Nullability check
+      val: AnyData = if v = data.get(f.name) { v } else { nil }
+      switch val {
+        case nil {
+          if !f.nullable {
+            errs.push(FieldError { field: fpath, msg: "cannot be null" })
+          }
+          continue
+        }
+        else { }
+      }
+
+      // 4b. Wire coercion for :time and :bytes
+      if f.kind == :time {
+        switch val {
+          case ts: String {
+            if tm = time.Time.parse_iso(ts) {
+              val = tm
+              data[f.name] = tm
+            }
+          }
+          else { }
+        }
+      } else if f.kind == :bytes {
+        switch val {
+          case arr: Array(AnyData) {
+            if bs = coerce_int_array_to_bytes(arr) {
+              val = bs
+              data[f.name] = bs
+            }
+          }
+          else { }
+        }
+      }
+
+      // 5. Type check
+      if !matches_type(val, f.kind) {
+        errs.push(FieldError { field: fpath, msg: "must be ${f.kind.label()}" })
+        continue
+      }
+
+      // 6. Type-specific checks
+      switch val {
+        case s: String {
+          clen = utf8_len(s)
+          if f.min_length >= 0 && clen < f.min_length {
+            errs.push(FieldError { field: fpath, msg: "must be at least ${f.min_length} characters" })
+          }
+          if f.max_length >= 0 && clen > f.max_length {
+            errs.push(FieldError { field: fpath, msg: "must be at most ${f.max_length} characters" })
+          }
+          if f.one_of.size > 0 {
+            ok = false
+            for allowed in f.one_of {
+              if s == allowed {
+                ok = true
+                break
+              }
+            }
+            if !ok {
+              errs.push(FieldError { field: fpath, msg: "must be one of: ${f.one_of.join(", ")}" })
+            }
+          }
+          if pat = f.pattern {
+            if rx = regex.Regex.compile(pat) {
+              defer { rx.close() }
+              if !rx.find(s).is_some() {
+                errs.push(FieldError { field: fpath, msg: "does not match pattern" })
+              }
+            } else _ { }
+          }
+          if ferr = check_format(f.format, s) {
+            errs.push(FieldError { field: fpath, msg: ferr })
+          }
+          if cf = f.custom_format {
+            if !(cf.check)(s) {
+              errs.push(FieldError { field: fpath, msg: cf.err_msg })
+            }
+          }
+        }
+        case n: Int {
+          nf = n.to_f()
+          if mn = f.min_val, nf < mn {
+            errs.push(FieldError { field: fpath, msg: "must be at least ${mn}" })
+          }
+          if mx = f.max_val, nf > mx {
+            errs.push(FieldError { field: fpath, msg: "must be at most ${mx}" })
+          }
+        }
+        case fl: Float64 {
+          if mn = f.min_val, fl < mn {
+            errs.push(FieldError { field: fpath, msg: "must be at least ${mn}" })
+          }
+          if mx = f.max_val, fl > mx {
+            errs.push(FieldError { field: fpath, msg: "must be at most ${mx}" })
+          }
+        }
+        case h: Hash(String, AnyData) {
+          if sub = f.sub_schema {
+            sub_method = if method == :patch { Method.create } else { method }
+            sub.validate_into(h, sub_method, fpath, false, errs)
+          }
+        }
+        case arr: Array(AnyData) {
+          if f.min_length >= 0 && arr.size < f.min_length {
+            errs.push(FieldError { field: fpath, msg: "must have at least ${f.min_length} items" })
+          }
+          if f.max_length >= 0 && arr.size > f.max_length {
+            errs.push(FieldError { field: fpath, msg: "must have at most ${f.max_length} items" })
+          }
+          if sub = f.sub_schema {
+            for idx, item in arr {
+              ip = "${fpath}[${idx}]"
+              switch item {
+                case ih: Hash(String, AnyData) {
+                  item_method = if method == :patch { Method.create } else { method }
+                  sub.validate_into(ih, item_method, ip, false, errs)
+                }
+                else {
+                  errs.push(FieldError { field: ip, msg: "must be Hash" })
+                }
+              }
+            }
+          } else if et = f.element_type {
+            for idx, item in arr {
+              cur = item
+              if et == :time {
+                switch cur {
+                  case ts: String {
+                    if tm = time.Time.parse_iso(ts) {
+                      cur = tm
+                      arr[idx] = tm
+                    }
+                  }
+                  else { }
+                }
+              } else if et == :bytes {
+                switch cur {
+                  case iarr: Array(AnyData) {
+                    if bs = coerce_int_array_to_bytes(iarr) {
+                      cur = bs
+                      arr[idx] = bs
+                    }
+                  }
+                  else { }
+                }
+              }
+              if !matches_type(cur, et) {
+                errs.push(FieldError { field: "${fpath}[${idx}]", msg: "must be ${et.label()}" })
+              }
+            }
+          }
+        }
+        else { }
+      }
+    }
+  }
+}
+
+fn strip_bracket(seg: String): String {
+  for i in 0..seg.size {
+    if seg[i] == 91 {
+      return seg[..i]
+    }
+  }
+  seg
+}
+
+fn join_path(prefix: String, name: String): String {
+  if prefix.size == 0 {
+    return name
+  }
+  "${prefix}.${name}"
+}
+
+fn utf8_len(s: String): Int {
+  count = 0
+  for i in 0..s.size {
+    if (s[i] & 0xC0) != 0x80 {
+      count += 1
+    }
+  }
+  count
+}
+
+fn coerce_int_array_to_bytes(arr: Array(AnyData)): Bytes? {
+  buf = Buf.new(arr.size)
+  for item in arr {
+    switch item {
+      case n: Int {
+        if n < 0 || n > 255 {
+          return nil
+        }
+        buf.push_byte(n)
+      }
+      else {
+        return nil
+      }
+    }
+  }
+  buf.to_bytes()
+}
+
+pub fn matches_type(val: AnyData, kind: FieldType): Bool {
+  switch kind {
+    case any { true }
+    case str {
+      switch val {
+        case String { true }
+        else { false }
+      }
+    }
+    case int {
+      switch val {
+        case Int { true }
+        else { false }
+      }
+    }
+    case float {
+      switch val {
+        case f: Float64 { f.is_finite() }
+        case Int { true }
+        else { false }
+      }
+    }
+    case bool {
+      switch val {
+        case Bool { true }
+        else { false }
+      }
+    }
+    case time {
+      switch val {
+        case time.Time { true }
+        else { false }
+      }
+    }
+    case bytes {
+      switch val {
+        case Bytes { true }
+        else { false }
+      }
+    }
+    case hash {
+      switch val {
+        case Hash(String, AnyData) { true }
+        else { false }
+      }
+    }
+    case array {
+      switch val {
+        case Array(AnyData) { true }
+        else { false }
+      }
+    }
+  }
+}

@@ -1,16 +1,47 @@
-// RuleContext, HttpOverrides, Cookie, and lazy ParamsView / HeadersView.
+// Request Context, Provider enum, Result ADT, HttpOverrides, Cookie,
+// HeadersView, and ParamsView.
 
-import core.types { AnyData, Record, dig_bool, dig_bytes, dig_float, dig_int, dig_str, dig_time, empty_record }
-import schema.schema { ServiceMethod }
-import service.error { ServiceError }
-import service.query { Query }
+import alumna.error { ServiceError }
+import alumna.query { Query }
+import alumna.schema { Method }
+import alumna.types { AnyData, Record, dig_array, dig_bool, dig_bytes, dig_float, dig_int, dig_record, dig_str, dig_time, empty_record }
 import std.time
 
-pub enum RulePhase {
+pub enum Phase {
   before
   after
   after_commit
   error
+}
+
+pub enum Provider {
+  rest
+  local
+  websocket
+  internal
+
+  pub fn to_s: String {
+    switch self {
+      case rest { "rest" }
+      case local { "local" }
+      case websocket { "websocket" }
+      case internal { "internal" }
+    }
+  }
+}
+
+pub enum Scope {
+  all
+  read
+  write
+  mutate
+  find
+  get
+  create
+  update
+  patch
+  remove
+  options
 }
 
 pub enum SameSite {
@@ -32,38 +63,30 @@ pub struct Cookie {
   pub value: String
   pub max_age: Int? = nil
   pub path: String = "/"
-  pub domain: String = ""
+  pub domain: String? = nil
   pub http_only: Bool = true
-  pub secure: Bool = false
+  pub secure: Bool = true
   pub same_site: SameSite = :lax
 
-  fn sanitize_cookie_part(s: String): String {
-    buf = Buf.new(s.size)
-    for b in s.bytes {
-      if b > 32 && b != 59 && b != 127 {
-        buf.push_byte(b)
-      }
-    }
-    buf.to_s()
-  }
-
   pub fn to_set_cookie_header: String {
-    buf = Buf.new()
-    buf.push_str("${sanitize_cookie_part(self.name)}=${sanitize_cookie_part(self.value)}")
+    buf = Buf.new(96)
+    buf.push_str("${self.name}=${self.value}")
     if ma = self.max_age {
       buf.push_str("; Max-Age=${ma}")
     }
     if self.path.size > 0 {
-      buf.push_str("; Path=${sanitize_cookie_part(self.path)}")
+      buf.push_str("; Path=${self.path}")
     }
-    if self.domain.size > 0 {
-      buf.push_str("; Domain=${sanitize_cookie_part(self.domain)}")
-    }
-    if self.secure {
-      buf.push_str("; Secure")
+    if dom = self.domain {
+      if dom.size > 0 {
+        buf.push_str("; Domain=${dom}")
+      }
     }
     if self.http_only {
       buf.push_str("; HttpOnly")
+    }
+    if self.secure {
+      buf.push_str("; Secure")
     }
     buf.push_str("; SameSite=${self.same_site.to_s()}")
     buf.to_s()
@@ -89,23 +112,19 @@ pub class HttpOverrides {
 }
 
 pub fn ascii_lower(s: String): String {
-  n = s.size
-  first_upper = -1
-  for i in 0..n {
+  has_upper = false
+  for i in 0..s.size {
     b = s[i]
     if b >= 65 && b <= 90 {
-      first_upper = i
+      has_upper = true
       break
     }
   }
-  if first_upper < 0 {
+  if !has_upper {
     return s
   }
-  buf = Buf.new(n)
-  for i in 0..first_upper {
-    buf.push_byte(s[i])
-  }
-  for i in first_upper..n {
+  buf = Buf.new(s.size)
+  for i in 0..s.size {
     b = s[i]
     if b >= 65 && b <= 90 {
       buf.push_byte(b + 32)
@@ -116,7 +135,6 @@ pub fn ascii_lower(s: String): String {
   buf.to_s()
 }
 
-// Case-insensitive request header view with mutable overlay.
 pub class HeadersView {
   base: Hash(String, String)
   overlay: Hash(String, String)? = nil
@@ -189,7 +207,6 @@ pub class HeadersView {
   }
 }
 
-// Case-sensitive query parameter view with mutable overlay.
 pub class ParamsView {
   base: Array((String, String))
   overlay: Hash(String, String)? = nil
@@ -218,10 +235,13 @@ pub class ParamsView {
         return ov.get(name)
       }
     }
-    for (k, v) in self.base {
+    i = self.base.size - 1
+    while i >= 0 {
+      (k, v) = self.base[i]
       if k == name {
         return v
       }
+      i -= 1
     }
     nil
   }
@@ -240,13 +260,13 @@ pub class ParamsView {
   pub fn entries: Array((String, String)) {
     if ov = self.overlay {
       out: Array((String, String)) = []
-      for k in ov.keys() {
-        if v = ov.get(k) {
+      for (k, v) in self.base {
+        if !ov.has(k) {
           out.push((k, v))
         }
       }
-      for (k, v) in self.base {
-        if !ov.has(k) {
+      for k in ov.keys() {
+        if v = ov.get(k) {
           out.push((k, v))
         }
       }
@@ -256,97 +276,114 @@ pub class ParamsView {
   }
 }
 
-pub enum ResultKind {
-  empty
-  record
-  list
-}
+pub enum Result {
+  none
+  one(Record)
+  many(Array(Record))
 
-pub class ServiceResult {
-  pub kind: ResultKind
-  pub rec: Record
-  pub list: Array(Record)
-
-  pub fn initialize(self.kind, self.rec, self.list) {
+  pub fn record: Record? {
+    switch self {
+      case one (r) { r }
+      else { nil }
+    }
   }
 
-  pub fn self.none: ServiceResult {
-    ServiceResult.new(:empty, empty_record(), [])
-  }
-
-  pub fn self.one(r: Record): ServiceResult {
-    ServiceResult.new(:record, r, [])
-  }
-
-  pub fn self.many(rs: Array(Record)): ServiceResult {
-    ServiceResult.new(:list, empty_record(), rs)
+  pub fn records: Array(Record)? {
+    switch self {
+      case many (rs) { rs }
+      else { nil }
+    }
   }
 }
 
-pub type CallHandler = fn(String, ServiceMethod, Record, ParamsView, HeadersView, String?, Record): ServiceResult | ServiceError
+pub type CallHandler = fn(String, Method, Record, ParamsView, HeadersView, String?, Record): Result | ServiceError
 
-pub class RuleContext {
-  pub path: String
-  pub method: ServiceMethod
-  pub http_method: String
-  pub remote_ip: String
-  pub provider: String
-  pub id: String?
-  pub phase: RulePhase = :before
+pub class Context {
+  pub get path: String
+  pub get method: Method
+  pub get http_method: String
+  pub get remote_ip: String
+  pub get provider: Provider
+  pub get id: String?
   pub params: ParamsView
   pub headers: HeadersView
   pub data: Record
-  pub result: ServiceResult = ServiceResult.none()
-  pub result_set: Bool = false
+  pub result: Result = :none
+  pub get result_set: Bool = false
   pub error: ServiceError? = nil
-  pub http: HttpOverrides = HttpOverrides.new()
+  pub get phase: Phase = :before
   pub store: Record = empty_record()
-  pub default_query_limit: Int? = nil
-  pub max_query_limit: Int? = nil
+  pub http: HttpOverrides = HttpOverrides.new()
+
+  // Dedicated internal framework metadata (kept off user `ctx.store`).
+  pub req_t0: Int = 0
+  pub cache_hit: Bool = false
+  pub cache_fgen: Int? = nil
+  pub session_id: String? = nil
+  pub connection_id: String? = nil
+
+  default_query_limit: Int? = nil
+  max_query_limit: Int? = nil
   cached_query: Query? = nil
-  cached_query_ver: Int = -1
+  cached_params_version: Int = -1
   dispatcher: CallHandler? = nil
 
   pub fn initialize(
     self.path,
     self.method,
-    self.http_method = "GET",
-    self.remote_ip = "127.0.0.1",
-    self.provider = "rest",
-    self.id = nil,
-    self.params = ParamsView.empty(),
-    self.headers = HeadersView.empty(),
-    self.data = empty_record(),
-    self.default_query_limit = nil,
-    self.max_query_limit = nil,
-    self.dispatcher = nil
+    http_method: String = "GET",
+    remote_ip: String = "127.0.0.1",
+    provider: Provider = :rest,
+    id: String? = nil,
+    params: ParamsView = ParamsView.empty(),
+    headers: HeadersView = HeadersView.empty(),
+    data: Record = empty_record(),
+    default_query_limit: Int? = nil,
+    max_query_limit: Int? = nil,
+    dispatcher: CallHandler? = nil,
+    connection_id: String? = nil
   ) {
+    self.http_method = http_method
+    self.remote_ip = remote_ip
+    self.provider = provider
+    self.id = id
+    self.params = params
+    self.headers = headers
+    self.data = data
+    self.default_query_limit = default_query_limit
+    self.max_query_limit = max_query_limit
+    self.dispatcher = dispatcher
+    self.connection_id = connection_id
   }
 
-  pub fn set_result(r: ServiceResult) {
-    self.result = r
+  pub fn set_phase(p: Phase) {
+    self.phase = p
+  }
+
+  pub fn set_result(res: Result) {
+    self.result = res
     self.result_set = true
   }
 
   pub fn set_record(r: Record) {
-    self.set_result(ServiceResult.one(r))
+    self.result = Result.one(r)
+    self.result_set = true
   }
 
-  pub fn set_records(rs: Array(Record)) {
-    self.set_result(ServiceResult.many(rs))
+  pub fn set_records(list: Array(Record)) {
+    self.result = Result.many(list)
+    self.result_set = true
   }
 
   pub fn query: Query {
-    if self.cached_query_ver == self.params.version {
-      if q = self.cached_query {
-        return q
-      }
+    if q = self.cached_query, self.cached_params_version == self.params.version {
+      return q
     }
-    q = Query.parse(self.params.entries())
-    q.apply_limit_caps(self.default_query_limit, self.max_query_limit)
-    self.cached_query = q
-    self.cached_query_ver = self.params.version
-    q
+    parsed = Query.parse(self.params.entries())
+    parsed.apply_limit_caps(self.default_query_limit, self.max_query_limit)
+    self.cached_query = parsed
+    self.cached_params_version = self.params.version
+    parsed
   }
 
   pub fn data_str(key: String): String? { dig_str(self.data, key) }
@@ -355,23 +392,26 @@ pub class RuleContext {
   pub fn data_bool(key: String): Bool? { dig_bool(self.data, key) }
   pub fn data_time(key: String): time.Time? { dig_time(self.data, key) }
   pub fn data_bytes(key: String): Bytes? { dig_bytes(self.data, key) }
+  pub fn data_record(key: String): Record? { dig_record(self.data, key) }
+  pub fn data_array(key: String): Array(AnyData)? { dig_array(self.data, key) }
 
-  // Inter-service call: dispatches through App's full rule pipeline with
-  // provider "internal", isolated params, inherited headers, and shallow-copied store.
+  pub fn store_str(key: String): String? { dig_str(self.store, key) }
+  pub fn store_int(key: String): Int? { dig_int(self.store, key) }
+  pub fn store_float(key: String): Float64? { dig_float(self.store, key) }
+  pub fn store_bool(key: String): Bool? { dig_bool(self.store, key) }
+  pub fn store_record(key: String): Record? { dig_record(self.store, key) }
+
   pub fn call(
     target_path: String,
-    target_method: ServiceMethod,
+    target_method: Method,
     data: Record = empty_record(),
     params: ParamsView = ParamsView.empty(),
     id: String? = nil,
     extra_store: Record = empty_record()
-  ): ServiceResult | ServiceError {
+  ): Result | ServiceError {
     if disp = self.dispatcher {
       child_store = empty_record()
       for k in self.store.keys() {
-        if k == "alumna.t0" || k == "alumna.cache.hit" || k == "alumna.cache.fgen" {
-          continue
-        }
         if v = self.store.get(k) {
           child_store[k] = v
         } else {

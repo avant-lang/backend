@@ -1,7 +1,7 @@
 // JSON encoder & decoder for Alumna's AnyData and Record types.
 // Uses std.json (yyjson) for decoding and fast Buf streaming for encoding.
 
-import core.types { AnyData, Record, empty_record }
+import alumna.types { AnyData, Record, empty_record }
 import std.json
 import std.time
 

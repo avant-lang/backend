@@ -1,42 +1,32 @@
-// JWT-authenticated API with HS256 token verification, rate limiting, and response caching.
-import app { App, ServiceBuilder }
-import core.types { Record }
-import rule.builtin
-import schema.schema { Schema }
-import std.http
-import store.cache { MemoryCache }
+// JWT-protected Users API with rate limiting, response caching, and HS256 token issuance.
 
-pub fn main {
-  secret = "super-secret-signing-key"
-  rl_store = builtin.MemoryRateLimitStore.create_new().to_port()
-  cache_port = MemoryCache.create_new().to_port()
-  cache_rule = builtin.cache(cache_port, 5000)
+import alumna { App, Cache, Context, Record, Schema, ServiceError, jwt_encode }
+import std.time
 
-  note_schema = Schema.builder()
-    .str("title", min_length: 1)
-    .str("body", required: false)
-    .build()
+const jwt_secret = "change-me-in-production"
 
-  my_app = App.builder()
-    .before(builtin.rate_limit(limit: 120, window_sec: 60, store: rl_store), on: :all)
-    .use_memory("/notes", schema: note_schema, setup: (sb: ServiceBuilder) {
-      sb.before(builtin.jwt_rule(secret), on: :all)
-      sb.before(builtin.validate(note_schema), on: :write)
-      sb.before(cache_rule, on: :read)
-      sb.after(cache_rule, on: :all)
-    })
-    .build()
+fn main {
+  users = Schema.new()
+    .str("email", format: :email, unique: true)
+    .str("name", min_length: 1)
 
-  demo_claims: Record = ["sub": "user-1", "role": "admin"]
-  if token = builtin.jwt_encode(demo_claims, secret) {
-    print("Demo Bearer token: ${token}")
-  } else _ { }
+  cache_store = Cache.memory()
 
-  if srv = http.listen(3002, host: "127.0.0.1") {
-    _ = my_app.mount_server(srv)
-    print("Listening on http://127.0.0.1:3002/notes")
-    srv.serve()
-  } else e {
-    print("listen failed: ${e.message}")
+  app = App.new()
+    .rate_limit(100, window: time.seconds(60))
+    .action("/login") (ctx: Context): Record | ServiceError {
+      email = ctx.data_str("email") ?? return ServiceError.bad_request("email is required")
+      claims: Record = ["sub": email, "exp": time.now().sec + 3600]
+      token = jwt_encode(claims, jwt_secret)?
+      ["token": token]
+    }
+    .memory("/users", schema: users) (s) {
+      s.jwt(jwt_secret)
+      s.cache(cache_store, ttl: time.seconds(30))
+    }
+
+  app.listen(3000, host: "127.0.0.1") else e {
+    puts("listen failed: ${e.message()}")
+    return
   }
 }

@@ -3,8 +3,8 @@
 // Enforces a 65,536 element pre-allocation cap, nesting depth cap (64),
 // UTF-8 string validation, finite-float validation, and trailing-byte rejection.
 
-import core.json_codec { CodecError }
-import core.types { AnyData, Record, empty_record }
+import alumna.json_codec { CodecError }
+import alumna.types { AnyData, Record, empty_record }
 import std.msgpack
 import std.time
 

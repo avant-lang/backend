@@ -1,9 +1,0 @@
-// Backing-store error value for Cache, SessionStore, and RateLimitStore ports.
-
-pub struct StoreError: Error {
-  pub msg: String
-
-  pub fn message: String {
-    self.msg
-  }
-}

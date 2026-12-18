@@ -1,0 +1,176 @@
+// Tests for App DSL, trailing-lambda setup, auto-validation, app.action,
+// BuildError centralization, Service.with_* overrides, HTTP/WS dispatch,
+// trusted proxies, LIFO on_stop hooks, and periodic jobs.
+
+import alumna { App, AppClient, BuildError, Cache, Context, HeadersView, Record, Schema, Service, ServiceError, SocketClient, dig_int, dig_str, parse_cidr, resolve_remote_ip, resolve_route_path }
+import alumna.msgpack
+import std.http
+import std.sync
+import std.testing
+import std.time
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("App fluent DSL, auto-validate, action, trailing lambdas, and Service.with_* override", () {
+    messages = Schema.new()
+      .str("body", min_length: 1)
+      .str("author", required: false, default: "anon")
+
+    custom_svc = Service.memory(schema: messages).with_get((ctx: Context): Record? | ServiceError {
+      ["id": ctx.id ?? "0", "body": "overridden", "author": "system"]
+    })
+
+    app = App.new()
+      .cors(origins: ["*"])
+      .memory("/messages", schema: messages) (s) {
+        s.after((ctx: Context): ServiceError? {
+          ctx.http.set_header("X-Alumna", "v2")
+          nil
+        })
+      }
+      .mount("/custom", custom_svc)
+      .action("/ping", on: :find) (ctx: Context): Record | ServiceError {
+        _ = ctx
+        ["pong": true]
+      }
+      .action("/login") (ctx: Context): Record | ServiceError {
+        email = ctx.data_str("email") ?? return ServiceError.bad_request("email required")
+        ["token": "tok-${email}"]
+      }
+
+    client = AppClient.from_app(app) else e {
+      t.check(false, "compile failed: ${e.message()}")
+      return nil
+    }
+
+    // Auto-validation rejects empty body with 422 without calling s.validate()
+    bad = client.post("/messages", ["body": ""])
+    t.check(bad.status() == 422, "auto-validate rejects empty body with 422")
+
+    // Valid create injects static default and runs after rule
+    ok = client.post("/messages", ["body": "hello"])
+    t.check(ok.status() == 201 && (ok.header("X-Alumna") ?? "") == "v2", "POST 201 with after header")
+    if rec = ok.json_record() {
+      t.check((dig_str(rec, "author") ?? "") == "anon", "static default injected")
+    } else _ { t.check(false, "decode failed") }
+
+    // CORS preflight handled by single app.cors(...) call
+    opt = client.request("OPTIONS", "/messages")
+    t.check(opt.status() == 204 && (opt.header("Access-Control-Allow-Origin") ?? "") == "*", "single-call cors preflight 204")
+
+    // Non-CRUD action endpoints (GET /ping, POST /login, DELETE /login -> 405)
+    ping = client.get("/ping")
+    t.check(ping.status() == 200 && ping.body_text().contains("pong"), "GET /ping action works")
+    login = client.post("/login", ["email": "a@b.com"])
+    t.check(login.status() == 201 && login.body_text().contains("tok-a@b.com"), "POST /login action works")
+    t.check(client.delete("/login/1").status() == 405, "action rejects non-matching verb with 405")
+
+    // Service.with_get single-method override
+    ov = client.get("/custom/99")
+    t.check(ov.status() == 200 && ov.body_text().contains("overridden"), "Service.with_get override works")
+
+    // Route/method checked before body decode
+    t.check(client.request("POST", "/unknown", body: "{bad".bytes).status() == 404, "404 before body decode")
+    t.check(client.request("POST", "/messages/1", body: "{bad".bytes).status() == 405, "405 before body decode")
+    nil
+  })
+
+  t.test("BuildError centralizes invalid app configuration instead of panicking", () {
+    dup = App.new().memory("/a").memory("/a")
+    t.check(if _ = dup.compile() { false } else e { e.message().contains("already mounted") }, "duplicate mount returns BuildError")
+
+    bad_cors = App.new().cors(origins: ["*"], credentials: true)
+    t.check(if _ = bad_cors.compile() { false } else e { e.message().contains("wildcard") }, "wildcard cors + creds returns BuildError")
+
+    bad_jwt = App.new().jwt("")
+    t.check(if _ = bad_jwt.compile() { false } else e { e.message().contains("secret") }, "empty jwt secret returns BuildError")
+
+    bad_lim = App.new().default_query_limit(-5)
+    t.check(if _ = bad_lim.compile() { false } else e { e.message().contains("default_query_limit") }, "negative limit returns BuildError")
+
+    bad_cidr = App.new().trust_proxies(:list, cidrs: ["not-a-cidr"])
+    t.check(if _ = bad_cidr.compile() { false } else e { e.message().contains("CIDR") }, "invalid CIDR returns BuildError")
+    nil
+  })
+
+  t.test("inter-service ctx.call, MessagePack negotiation, WS framing, and trust XFF cap", () {
+    app = App.new()
+      .memory("/audit")
+      .memory("/items") (s) {
+        s.after((ctx: Context): ServiceError? {
+          if ctx.method == :create {
+            _ = ctx.call("/audit", :create, data: ["event": "created"])
+          }
+          nil
+        }, on: :create)
+      }
+    compiled = app.compile() else _ { panic("compile") }
+    client = AppClient.new(compiled)
+
+    // MessagePack in & out
+    mp_body = if b = msgpack.encode_record(["name": "bin"]) { b } else _ { "".bytes }
+    mp_resp = client.request("POST", "/items", body: mp_body, headers: [
+      http.Header { name: "Content-Type", value: "application/msgpack" },
+      http.Header { name: "Accept", value: "application/msgpack" },
+    ])
+    t.check(mp_resp.status() == 201, "MessagePack POST 201")
+    if dec = msgpack.decode_record(mp_resp.raw.body) {
+      t.check((dig_str(dec, "name") ?? "") == "bin", "MessagePack decoded")
+    } else _ { t.check(false, "msgpack decode failed") }
+
+    // Audit created by ctx.call
+    aud = client.get("/audit")
+    t.check(aud.body_text().contains("created"), "ctx.call created audit record")
+
+    // WebSocket framing, params, pushed messages, and bad frame 400
+    ws = SocketClient.open(compiled, ws_id: 1)
+    t.check(ws.send_raw("{\"id\":1,\"method\":\"create\",\"path\":\"/items\",\"data\":\"bad\"}").contains("400"), "WS rejects non-object data")
+    _ = ws.call(:create, "/items", id: 2, data: ["name": "ws1"])
+    if found = ws.call(:find, "/items", id: 3, params: ["$limit": 1]) {
+      t.check(found.has("result"), "WS find with params succeeds")
+    } else _ { t.check(false, "WS find failed") }
+    _ = compiled.connections.send(ws.connection_id, "push-1")
+    t.check((ws.pop_pushed() ?? "") == "push-1" && ws.pushed_count() == 0, "WS push + pop_pushed")
+    ws.close()
+
+    // Root-mounted /:id & oversized XFF
+    if rr = resolve_route_path("/99", (p: String): Bool { p == "/" }) {
+      t.check(rr.service_path == "/" && (rr.resource_id ?? "") == "99", "root-mounted /:id resolves")
+    } else { t.check(false, "root /:id failed") }
+
+    pad = Buf.new(2500)
+    for _i in 0..220 {
+      _ = _i
+      pad.push_str("198.51.100.1, ")
+    }
+    pad.push_str("203.0.113.88, 10.0.0.2")
+    hv = HeadersView.new(["X-Forwarded-For": pad.to_s()])
+    cidrs = [parse_cidr("10.0.0.0/8") ?? panic("cidr")]
+    t.check(resolve_remote_ip("10.0.0.1", hv, :list, cidrs) == "203.0.113.88", "oversized XFF keeps rightmost client IP")
+    nil
+  })
+
+  t.test("CompiledApp.close runs on_stop hooks in reverse LIFO order and is idempotent", () {
+    order = sync.Mutex(Array(Int)).new([])
+    app = App.new()
+      .memory("/items")
+      .on_stop () { order.with (arr) { arr.push(1) } }
+      .on_stop () { order.with (arr) { arr.push(2) } }
+      .on_stop () { order.with (arr) { arr.push(3) } }
+
+    compiled = app.compile() else _ { panic("compile") }
+    compiled.close()
+    compiled.close() // idempotent: must not run hooks a second time
+
+    got = order.with (arr): Array(Int) {
+      out: Array(Int) = []
+      for x in arr { out.push(x) }
+      out
+    }
+    t.check(got.size == 3 && got[0] == 3 && got[1] == 2 && got[2] == 1, "on_stop runs once in reverse LIFO order")
+    nil
+  })
+
+  t.finish()
+}

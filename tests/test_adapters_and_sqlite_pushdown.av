@@ -1,0 +1,101 @@
+// Adapter compliance suite for MemoryService and SqliteService, plus
+// SQLite query pushdown and expression-index verification.
+
+import alumna { ParamsView, Record, Schema, Service, SqliteService, build_ctx, dig_int, dig_str, run_adapter_suite }
+import std.fs
+import std.sqlite
+import std.testing
+
+fn main {
+  t = std.testing.Test.new()
+
+  // 1. Universal compliance suite on MemoryService
+  run_adapter_suite(t, "MemoryService") (sc) {
+    Service.memory(schema: sc)
+  }
+
+  // 2. Universal compliance suite on SqliteService
+  db_path = "/tmp/avant_alumna_v2_suite.db"
+  _ = fs.delete(db_path)
+  _ = fs.delete("${db_path}-wal")
+  _ = fs.delete("${db_path}-shm")
+  run_adapter_suite(t, "SqliteService") (sc) {
+    sq = SqliteService.open(db_path, table: "users", schema: sc) else e {
+      panic("sqlite open failed: ${e.message()}")
+    }
+    sq.to_service()
+  }
+  _ = fs.delete(db_path)
+  _ = fs.delete("${db_path}-wal")
+  _ = fs.delete("${db_path}-shm")
+
+  // 3. SQLite persistent connection, expression index creation, and SQL pushdown
+  t.test("SqliteService creates real expression indexes and pushes down WHERE/ORDER/LIMIT/OFFSET", () {
+    p = "/tmp/avant_alumna_pushdown.db"
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    sc = Schema.new()
+      .str("email", format: :email, unique: true)
+      .int("score", indexed: true)
+      .str("tier", indexed: true)
+      .index(["tier", "score"])
+
+    sq = SqliteService.open(p, table: "players", schema: sc) else e {
+      t.check(false, "open failed: ${e.message()}")
+      return nil
+    }
+    sq.create_indexes() else e {
+      t.check(false, "create_indexes failed: ${e.message()}")
+      sq.close()
+      return nil
+    }
+
+    // Seed 200 rows
+    for i in 0..200 {
+      tier = if i % 2 == 0 { "gold" } else { "silver" }
+      _ = sq.create(build_ctx("/players", :create, data: [
+        "email": "p${i}@example.com",
+        "score": i * 10,
+        "tier": tier,
+      ]))
+    }
+
+    // Pushdown query: tier=gold, score>=1500, sort score:-1, skip 2, limit 5
+    pv = ParamsView.new([
+      ("tier", "gold"),
+      ("score[$gte]", "1500"),
+      ("$sort", "score:-1"),
+      ("$skip", "2"),
+      ("$limit", "5"),
+    ])
+    if rows = sq.find(build_ctx("/players", :find, params: pv)) {
+      t.check(rows.size == 5, "pushdown returned 5 rows")
+      // Highest even i < 200 is 198 (score 1980); skip 2 -> 194 (score 1940)
+      t.check((dig_int(rows[0], "score") ?? 0) == 1940, "pushdown ORDER BY + OFFSET exact top row")
+      t.check((dig_int(rows[4], "score") ?? 0) == 1860, "pushdown LIMIT exact bottom row")
+    } else e {
+      t.check(false, "pushdown find failed: ${e.message()}")
+    }
+
+    sq.close()
+
+    // Verify SQLite actually created the expression indexes in sqlite_master
+    if db = std.sqlite.open(p) {
+      if st = db.prepare("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='players' AND name LIKE 'idx_players_%'") {
+        if has = st.step(), has {
+          t.check(st.col_int(0) >= 4, "SQLite created >= 4 expression indexes")
+        }
+        _ = st.close()
+      } else _ { t.check(false, "prepare failed") }
+      _ = db.close()
+    } else _ { t.check(false, "verify open failed") }
+
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    nil
+  })
+
+  t.finish()
+}

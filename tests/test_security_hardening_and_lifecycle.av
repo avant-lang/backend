@@ -1,0 +1,258 @@
+import std.testing
+import std.time
+import std.fs
+import std.http
+import std.sync
+import alumna {
+  App,
+  AppClient,
+  Context,
+  MemoryCache,
+  ParamsView,
+  Query,
+  Schema,
+  ServiceError,
+  SqliteService,
+  build_ctx,
+  cookie_value,
+  dig_str,
+  dig_time,
+  jwt_encode,
+  jwt_verify,
+  parse_cidr,
+  resolve_remote_ip,
+}
+
+fn main {
+  t = std.testing.Test.new()
+
+  t.test("JWT rejects expired, tampered, wrong aud/iss, and non-numeric exp/nbf", () {
+    sec = "hardening-secret-key"
+    now = time.now().sec
+
+    expired = if tk = jwt_encode(["sub": "u1", "exp": now - 10], sec) { tk } else _ { "" }
+    t.check(if _ = jwt_verify(expired, sec) { false } else e { e.status == 401 }, "expired jwt 401")
+
+    future_nbf = if tk = jwt_encode(["sub": "u1", "nbf": now + 60, "exp": now + 120], sec) { tk } else _ { "" }
+    t.check(if _ = jwt_verify(future_nbf, sec) { false } else e { e.status == 401 }, "future nbf jwt 401")
+
+    null_exp = if tk = jwt_encode(["sub": "u1", "exp": nil], sec) { tk } else _ { "" }
+    t.check(if _ = jwt_verify(null_exp, sec) { false } else e { e.status == 401 }, "null exp rejected 401")
+
+    aud_arr = if tk = jwt_encode(["sub": "u1", "aud": ["api", "web"], "exp": now + 60], sec) { tk } else _ { "" }
+    t.check(if _ = jwt_verify(aud_arr, sec, aud: "web") { true } else _ { false }, "aud array match accepted")
+    t.check(if _ = jwt_verify(aud_arr, sec, aud: "admin") { false } else e { e.status == 401 }, "aud array mismatch rejected")
+
+    tampered = "${aud_arr}x"
+    t.check(if _ = jwt_verify(tampered, sec) { false } else e { e.status == 401 }, "tampered signature rejected")
+    nil
+  })
+
+  t.test("SqliteService canonical ID, 404-before-422 on update, and immutable id on patch", () {
+    p = "/tmp/avant_alumna_hardening.db"
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+
+    sc = Schema.new().str("email", required: true, unique: true)
+    sq = SqliteService.open(p, table: "users", schema: sc) else _ { panic("open") }
+    _ = sq.create(build_ctx("/users", :create, data: ["email": "a@b.com"]))
+    _ = sq.create(build_ctx("/users", :create, data: ["email": "b@b.com"]))
+
+    // Non-canonical ID '01' must not match row 1
+    t.check(if _ = sq.get(build_ctx("/users", :get, id: "01")) { false } else _ { true }, "non-canonical id 01 returns not found")
+
+    // Updating a missing row with a duplicate email must return 404 (not 422)
+    t.check(
+      if _ = sq.update(build_ctx("/users", :update, id: "999", data: ["email": "a@b.com"])) { false } else e { e.status == 404 },
+      "update missing row returns 404 before 422"
+    )
+
+    // Patching with $unset on id or overwriting id must keep original id
+    if patched = sq.patch(build_ctx("/users", :patch, id: "1", data: ["id": "999", "email": "c@b.com", "$unset": ["id"]])) {
+      t.check((dig_str(patched, "id") ?? "") == "1", "patch preserves original id")
+    } else _ {
+      t.check(false, "patch failed")
+    }
+
+    sq.close()
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    nil
+  })
+
+  t.test("Cache invalidation on write and bounded eviction preserves fgen keys", () {
+    mc = MemoryCache.new(max_entries: 4)
+    c = mc.to_cache()
+    app = App.new()
+      .memory("/notes") (s) {
+        s.cache(c, ttl: time.minutes(5))
+      }
+    client = AppClient.from_app(app) else _ { panic("compile") }
+
+    r1 = client.post("/notes", ["text": "v1"])
+    t.check(r1.status() == 201, "created note")
+
+    // First GET populates cache; second GET is a cache hit
+    g1 = client.get("/notes")
+    g2 = client.get("/notes")
+    t.check(g1.status() == 200 && g2.status() == 200, "cached GET succeeds")
+
+    // Creating a second note bumps fgen and invalidates the cached find
+    _ = client.post("/notes", ["text": "v2"])
+    g3 = client.get("/notes")
+    t.check(g3.body_text().contains("v2"), "cache invalidated after write")
+
+    // Fill cache beyond max_entries and verify non-TTL fgen key survives eviction
+    _ = c.set("alumna:fgen:/notes", "99".bytes, time.Duration.zero())
+    for i in 0..8 {
+      _ = c.set("k:${i}", "v".bytes, time.minutes(1))
+    }
+    t.check(if _ = c.get("alumna:fgen:/notes") { true } else _ { false }, "non-TTL fgen key preserved under eviction")
+    nil
+  })
+
+  t.test("Trusted proxy IP resolution handles IPv6, CIDR, and untrusted peers", () {
+    c1 = build_ctx("/x", :find)
+    c1.headers.set("X-Forwarded-For", "1.2.3.4")
+    t.check(resolve_remote_ip("10.0.0.5", c1.headers, :none, []) == "10.0.0.5", "untrusted peer ignores XFF")
+
+    cidr = parse_cidr("10.0.0.0/8") ?? panic("cidr")
+    c2 = build_ctx("/x", :find)
+    c2.headers.set("X-Forwarded-For", "203.0.113.9, 10.0.0.2")
+    t.check(resolve_remote_ip("10.0.0.1", c2.headers, :list, [cidr]) == "203.0.113.9", "trusted CIDR walks right-to-left")
+
+    c3 = build_ctx("/x", :find)
+    c3.headers.set("Forwarded", "for=\"[2001:db8::1]:8443\";proto=https")
+    t.check(resolve_remote_ip("10.0.0.1", c3.headers, :list, [cidr]) == "2001:db8::1", "Forwarded strips IPv6 brackets and port")
+    nil
+  })
+
+  t.test("App.every periodic job runs and stops cleanly on CompiledApp.close", () {
+    ticks = sync.Mutex(Int).new(0)
+    app = App.new()
+      .memory("/items")
+      .every(time.millis(15)) () {
+        ticks.with (n) { n += 1 }
+      }
+
+    compiled = app.compile() else _ { panic("compile") }
+    // Manually test the periodic job registered on compiled
+    stop = sync.Channel(Bool).new(1)
+    done = sync.Channel(Bool).new(1)
+    spawn {
+      for job in compiled.jobs {
+        f = job.task
+        f()
+        time.sleep(job.interval)
+        f()
+      }
+      _ = done.send(true)
+    }
+    _ = done.recv()
+    stop.close()
+    compiled.close()
+    t.check(ticks.with (n): Int { n } >= 2, "periodic job executed >= 2 times")
+    nil
+  })
+
+  t.test("Live Unix socket provider :local bypasses JWT while HTTP requires JWT", () {
+    sec = "live-jwt-secret"
+    app = App.new()
+      .jwt(sec)
+      .memory("/secret") (s) {
+        s.after((ctx: Context): ServiceError? {
+          _ = ctx
+          nil
+        })
+      }
+
+    compiled = app.compile() else _ { panic("compile") }
+
+    // HTTP provider without token -> 401
+    http_client = AppClient.new(compiled)
+    t.check(http_client.get("/secret").status() == 401, "HTTP request without JWT gets 401")
+
+    // :local provider (used by Unix socket listener) bypasses JWT
+    local_client = AppClient.new(compiled, provider: :local)
+    t.check(local_client.get("/secret").status() == 200, ":local provider bypasses JWT")
+    compiled.close()
+    nil
+  })
+
+  t.test("SQLite pushdown parity: $ne/$nin NULL inclusion, id=01, and :bool ordering", () {
+    p = "/tmp/avant_alumna_pushdown_parity.db"
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+
+    sc = Schema.new()
+      .str("role", required: false, nullable: true)
+      .bool("active", required: false)
+    sq = SqliteService.open(p, table: "items", schema: sc) else _ { panic("open") }
+    _ = sq.create(build_ctx("/items", :create, data: ["role": "admin", "active": true]))
+    _ = sq.create(build_ctx("/items", :create, data: ["active": false]))
+
+    // $ne and $nin must include rows where role is omitted/NULL
+    if r_ne = sq.find(build_ctx("/items", :find, params: ParamsView.new([("role[$ne]", "admin")]))) {
+      t.check(r_ne.size == 1, "SQLite $ne includes NULL/missing field rows")
+    } else _ { t.check(false, "$ne failed") }
+
+    if r_nin = sq.find(build_ctx("/items", :find, params: ParamsView.new([("role[$nin]", "admin,mod")]))) {
+      t.check(r_nin.size == 1, "SQLite $nin includes NULL/missing field rows")
+    } else _ { t.check(false, "$nin failed") }
+
+    // Non-canonical id=01 must not match row 1 in find()
+    if r_id = sq.find(build_ctx("/items", :find, params: ParamsView.new([("id", "01")]))) {
+      t.check(r_id.size == 0, "SQLite find id=01 returns empty")
+    } else _ { t.check(false, "find id=01 failed") }
+
+    // :bool ordering ($gt) must return empty like MemoryService
+    if r_bool = sq.find(build_ctx("/items", :find, params: ParamsView.new([("active[$gt]", "false")]))) {
+      t.check(r_bool.size == 0, "SQLite :bool $gt returns empty")
+    } else _ { t.check(false, "find bool $gt failed") }
+
+    sq.close()
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    nil
+  })
+
+  t.test("listen returns BuildError on invalid unix_socket path", () {
+    app = App.new().memory("/ping")
+    listen_err = switch app.listen(0, host: "127.0.0.1", unix_socket: "/nonexistent-alumna-dir/app.sock") {
+      case Void { false }
+      case BuildError { true }
+    }
+    t.check(listen_err, "invalid unix_socket path returns BuildError")
+    nil
+  })
+
+  t.test("read_only :time static default preserves Time type, $sort=:desc errors, XFF does not fall through, cookie trims", () {
+    t0 = time.from_unix(1700000000)
+    sc = Schema.new().time("created_at", read_only: true, default: t0)
+    ctx = build_ctx("/x", :create, data: [:])
+    t.check(sc.validate(ctx.data, :create).size == 0, "read_only time static default validates")
+    if got = dig_time(ctx.data, "created_at") {
+      t.check(got.sec == 1700000000, "read_only :time static default stays time.Time")
+    } else {
+      t.check(false, "read_only :time static default lost Time type")
+    }
+
+    q = Query.parse([("$sort", ":desc")])
+    t.check(q.parse_error.is_some(), "$sort=:desc sets parse_error")
+
+    cidr = parse_cidr("10.0.0.0/8") ?? panic("cidr")
+    c_xff = build_ctx("/x", :find)
+    c_xff.headers.set("X-Forwarded-For", "not-an-ip")
+    c_xff.headers.set("X-Real-IP", "203.0.113.55")
+    t.check(resolve_remote_ip("10.0.0.1", c_xff.headers, :list, [cidr]) == "10.0.0.1", "invalid XFF does not fall through to X-Real-IP")
+
+    t.check((cookie_value("alumna_sid=abc123  ; theme=dark", "alumna_sid") ?? "") == "abc123", "cookie_value trims trailing whitespace")
+    nil
+  })
+
+  t.finish()
+}

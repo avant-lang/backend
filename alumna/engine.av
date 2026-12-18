@@ -1,0 +1,241 @@
+// 4-phase Rule Engine: RuleSet builder -> frozen CompiledPipelines (`const class`).
+// Accepts single Scope or Array(Scope) uniformly via `Scope | Array(Scope)`.
+
+import alumna.context { Context, Phase, Scope }
+import alumna.error { ServiceError }
+import alumna.schema { Method }
+
+pub type Rule = fn(Context): ServiceError?
+pub type ScopeSpec = Scope | Array(Scope)
+
+pub fn method_index(m: Method): Int {
+  switch m {
+    case find { 0 }
+    case get { 1 }
+    case create { 2 }
+    case update { 3 }
+    case patch { 4 }
+    case remove { 5 }
+    case options { 6 }
+  }
+}
+
+fn expand_single_scope(scope: Scope, out: Array(Int)) {
+  switch scope {
+    case all {
+      out.push(0)
+      out.push(1)
+      out.push(2)
+      out.push(3)
+      out.push(4)
+      out.push(5)
+    }
+    case read {
+      out.push(0)
+      out.push(1)
+    }
+    case write {
+      out.push(2)
+      out.push(3)
+      out.push(4)
+    }
+    case mutate {
+      out.push(2)
+      out.push(3)
+      out.push(4)
+      out.push(5)
+    }
+    case find { out.push(0) }
+    case get { out.push(1) }
+    case create { out.push(2) }
+    case update { out.push(3) }
+    case patch { out.push(4) }
+    case remove { out.push(5) }
+    case options { out.push(6) }
+  }
+}
+
+fn expand_scopes(spec: ScopeSpec): Array(Int) {
+  raw: Array(Int) = []
+  switch spec {
+    case sc: Scope { expand_single_scope(sc, raw) }
+    case list: Array(Scope) {
+      for sc in list {
+        expand_single_scope(sc, raw)
+      }
+    }
+  }
+  seen = [false, false, false, false, false, false, false]
+  out: Array(Int) = []
+  for idx in raw {
+    if !seen[idx] {
+      seen[idx] = true
+      out.push(idx)
+    }
+  }
+  out
+}
+
+pub class RuleSet {
+  pub before_by_m: Array(Array(Rule)) = [[], [], [], [], [], [], []]
+  pub after_by_m: Array(Array(Rule)) = [[], [], [], [], [], [], []]
+  pub after_commit_by_m: Array(Array(Rule)) = [[], [], [], [], [], [], []]
+  pub error_by_m: Array(Array(Rule)) = [[], [], [], [], [], [], []]
+
+  pub fn initialize {
+  }
+
+  pub fn before(rule: Rule, on: ScopeSpec = :all): RuleSet {
+    for idx in expand_scopes(on) {
+      self.before_by_m[idx].push(rule)
+    }
+    self
+  }
+
+  pub fn before_all(rules: Array(Rule), on: ScopeSpec = :all): RuleSet {
+    for r in rules {
+      _ = self.before(r, on: on)
+    }
+    self
+  }
+
+  pub fn after(rule: Rule, on: ScopeSpec = :all): RuleSet {
+    for idx in expand_scopes(on) {
+      self.after_by_m[idx].push(rule)
+    }
+    self
+  }
+
+  pub fn after_all(rules: Array(Rule), on: ScopeSpec = :all): RuleSet {
+    for r in rules {
+      _ = self.after(r, on: on)
+    }
+    self
+  }
+
+  pub fn after_commit(rule: Rule, on: ScopeSpec = :all): RuleSet {
+    for idx in expand_scopes(on) {
+      self.after_commit_by_m[idx].push(rule)
+    }
+    self
+  }
+
+  pub fn after_commit_all(rules: Array(Rule), on: ScopeSpec = :all): RuleSet {
+    for r in rules {
+      _ = self.after_commit(r, on: on)
+    }
+    self
+  }
+
+  pub fn on_error(rule: Rule, on: ScopeSpec = :all): RuleSet {
+    for idx in expand_scopes(on) {
+      self.error_by_m[idx].push(rule)
+    }
+    self
+  }
+
+  pub fn on_error_all(rules: Array(Rule), on: ScopeSpec = :all): RuleSet {
+    for r in rules {
+      _ = self.on_error(r, on: on)
+    }
+    self
+  }
+}
+
+pub const class MethodPipeline {
+  pub before_rules: Array(Rule)
+  pub before_app_len: Int
+  pub after_rules: Array(Rule)
+  pub after_commit_rules: Array(Rule)
+  pub error_rules: Array(Rule)
+  pub error_svc_len: Int
+
+  pub fn initialize(
+    self.before_rules,
+    self.before_app_len,
+    self.after_rules,
+    self.after_commit_rules,
+    self.error_rules,
+    self.error_svc_len
+  ) {
+  }
+}
+
+pub const class CompiledPipelines {
+  pub by_method: Array(MethodPipeline)
+
+  pub fn initialize(self.by_method) {
+  }
+
+  pub fn for_method(m: Method): MethodPipeline {
+    self.by_method[method_index(m)]
+  }
+}
+
+pub fn compile_pipelines(app_rules: RuleSet, svc_rules: RuleSet): CompiledPipelines {
+  list: Array(MethodPipeline) = []
+  for idx in 0..7 {
+    bef: Array(Rule) = []
+    for r in app_rules.before_by_m[idx] { bef.push(r) }
+    app_len = bef.size
+    for r in svc_rules.before_by_m[idx] { bef.push(r) }
+
+    aft: Array(Rule) = []
+    for r in svc_rules.after_by_m[idx] { aft.push(r) }
+    for r in app_rules.after_by_m[idx] { aft.push(r) }
+
+    ac: Array(Rule) = []
+    for r in svc_rules.after_commit_by_m[idx] { ac.push(r) }
+    for r in app_rules.after_commit_by_m[idx] { ac.push(r) }
+
+    errs: Array(Rule) = []
+    for r in svc_rules.error_by_m[idx] { errs.push(r) }
+    svc_err_len = errs.size
+    for r in app_rules.error_by_m[idx] { errs.push(r) }
+
+    list.push(MethodPipeline.new(bef, app_len, aft, ac, errs, svc_err_len))
+  }
+  CompiledPipelines.new(list)
+}
+
+pub struct BeforeOutcome {
+  pub ok: Bool
+  pub stopped_in_app: Bool
+}
+
+pub fn run_before(pipe: MethodPipeline, ctx: Context): BeforeOutcome {
+  ctx.set_phase(:before)
+  for i, r in pipe.before_rules {
+    if ctx.result_set {
+      return BeforeOutcome { ok: true, stopped_in_app: false }
+    }
+    if err = (r)(ctx) {
+      ctx.error = err
+      return BeforeOutcome { ok: false, stopped_in_app: i < pipe.before_app_len }
+    }
+  }
+  BeforeOutcome { ok: true, stopped_in_app: false }
+}
+
+pub fn run_phase(rules: Array(Rule), ctx: Context, phase: Phase): Bool {
+  ctx.set_phase(phase)
+  for r in rules {
+    if err = (r)(ctx) {
+      ctx.error = err
+      return false
+    }
+  }
+  true
+}
+
+pub fn run_errors(pipe: MethodPipeline, ctx: Context, start_idx: Int) {
+  ctx.set_phase(:error)
+  i = start_idx
+  while i < pipe.error_rules.size {
+    r = pipe.error_rules[i]
+    if new_err = (r)(ctx) {
+      ctx.error = new_err
+    }
+    i += 1
+  }
+}

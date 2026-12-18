@@ -1,0 +1,973 @@
+// App setup DSL, frozen `const class CompiledApp` runtime, HTTP/WebSocket
+// dispatch, graceful lifecycle (`listen`/`close`/`closer`), periodic jobs,
+// and isolated LIFO `on_stop` hooks.
+
+import alumna.cache { Cache }
+import alumna.connections { Connections, PushSocket, ws_push_socket }
+import alumna.context { CallHandler, Context, HeadersView, ParamsView, Provider, Result, Scope }
+import alumna.engine { CompiledPipelines, Rule, RuleSet, ScopeSpec, compile_pipelines, run_before, run_errors, run_phase }
+import alumna.error { BuildError, ServiceError }
+import alumna.json_codec
+import alumna.router { SerializerKind, decode_body, headers_view_from_http, http_verb_for, normalize_path, params_view_from_http, parse_ws_method, resolve_http_method, resolve_route_path, serializer_from_header, write_error_response, write_response }
+import alumna.rules
+import alumna.schema { Method, Schema }
+import alumna.service { Service }
+import alumna.sqlite { SqliteService }
+import alumna.trust { IpCidr, TrustMode, parse_cidr, resolve_remote_ip }
+import alumna.types { AnyData, Record, dig_str, empty_record }
+import std.http
+import std.process
+import std.random
+import std.sync
+import std.time
+
+pub const class MountedService {
+  pub path: String
+  pub service: Service
+  pub pipelines: CompiledPipelines
+
+  pub fn initialize(self.path, self.service, self.pipelines) {
+  }
+}
+
+pub const class PeriodicJob {
+  pub interval: time.Duration
+  pub task: fn()
+
+  pub fn initialize(self.interval, self.task) {
+  }
+}
+
+pub class ServiceConfig {
+  pub path: String
+  pub service: Service
+  pub rules: RuleSet = RuleSet.new()
+  pub auto_validate: Bool
+  pub build_errors: Array(String) = []
+
+  pub fn initialize(self.path, self.service, auto_validate: Bool = true) {
+    self.auto_validate = auto_validate
+  }
+
+  pub fn before(rule: Rule, on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.before(rule, on: on)
+    self
+  }
+
+  pub fn before_all(rules: Array(Rule), on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.before_all(rules, on: on)
+    self
+  }
+
+  pub fn after(rule: Rule, on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.after(rule, on: on)
+    self
+  }
+
+  pub fn after_all(rules: Array(Rule), on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.after_all(rules, on: on)
+    self
+  }
+
+  pub fn after_commit(rule: Rule, on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.after_commit(rule, on: on)
+    self
+  }
+
+  pub fn after_commit_all(rules: Array(Rule), on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.after_commit_all(rules, on: on)
+    self
+  }
+
+  pub fn on_error(rule: Rule, on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.on_error(rule, on: on)
+    self
+  }
+
+  pub fn on_error_all(rules: Array(Rule), on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.on_error_all(rules, on: on)
+    self
+  }
+
+  pub fn validate(on: ScopeSpec = :write): ServiceConfig {
+    self.auto_validate = false
+    if sc = self.service.schema {
+      _ = self.rules.before(alumna.rules.validate(sc), on: on)
+    } else {
+      self.build_errors.push("service '${self.path}': validate() requires a schema")
+    }
+    self
+  }
+
+  pub fn cache(
+    store: Cache,
+    ttl: time.Duration = time.Duration.seconds(30),
+    skip_providers: Array(Provider) = [:internal]
+  ): ServiceConfig {
+    if !ttl.is_positive() {
+      self.build_errors.push("service '${self.path}': cache ttl must be positive")
+      return self
+    }
+    crule = alumna.rules.cache(store, ttl: ttl, skip_providers: skip_providers)
+    _ = self.rules.before(crule, on: :read)
+    _ = self.rules.after(crule, on: :all)
+    self
+  }
+
+  pub fn jwt(
+    secret: String,
+    store_key: String = "jwt",
+    header: String = "authorization",
+    scheme: String = "Bearer",
+    required: Bool = true,
+    skip_providers: Array(Provider) = [:internal, :local],
+    leeway: time.Duration = time.Duration.zero(),
+    iss: String? = nil,
+    aud: String? = nil,
+    on: ScopeSpec = :all
+  ): ServiceConfig {
+    if secret.size == 0 {
+      self.build_errors.push("service '${self.path}': jwt secret must not be empty")
+      return self
+    }
+    if leeway.is_negative() {
+      self.build_errors.push("service '${self.path}': jwt leeway must be >= 0")
+      return self
+    }
+    _ = self.rules.before(
+      alumna.rules.jwt_rule(secret, store_key: store_key, header: header, scheme: scheme, required: required, skip_providers: skip_providers, leeway: leeway, iss: iss, aud: aud),
+      on: on
+    )
+    self
+  }
+
+  pub fn session(sessions: Session, required: Bool = true, on: ScopeSpec = :all): ServiceConfig {
+    _ = self.rules.before(sessions.rule(required: required), on: on)
+    self
+  }
+}
+
+struct WsSessionData {
+  pub conn_id: String
+  pub remote_ip: String
+  pub headers_json: String
+  pub store_json: String
+}
+
+class WsSessionMap {
+  pub by_ws_id: Hash(Int, WsSessionData) = Hash(Int, WsSessionData).new()
+
+  pub fn initialize {
+  }
+}
+
+fn encode_ws_error(req_id: AnyData, err: ServiceError): String {
+  eobj: Record = ["message": err.msg, "status": err.status]
+  if det = err.details {
+    eobj["details"] = det
+  }
+  frame: Record = ["error": eobj]
+  switch req_id {
+    case nil { }
+    else { frame["id"] = req_id }
+  }
+  if s = json_codec.encode_record(frame) { s } else _ { "{\"error\":{\"message\":\"Internal server error\",\"status\":500}}" }
+}
+
+fn encode_ws_ok(req_id: AnyData, res: Result): String {
+  frame = empty_record()
+  switch req_id {
+    case nil { }
+    else { frame["id"] = req_id }
+  }
+  switch res {
+    case one (rec) { frame["result"] = rec }
+    case many (list) {
+      arr: Array(AnyData) = []
+      for r in list { arr.push(r) }
+      frame["result"] = arr
+    }
+    case none { frame["result"] = ["success": true] }
+  }
+  if s = json_codec.encode_record(frame) { s } else _ {
+    encode_ws_error(req_id, ServiceError.internal("Failed to encode response"))
+  }
+}
+
+pub const class CompiledApp {
+  pub services: Hash(String, MountedService)
+  pub connections: Connections
+  pub max_body_size: Int
+  pub default_query_limit: Int?
+  pub max_query_limit: Int?
+  pub default_serializer: SerializerKind
+  pub trust_mode: TrustMode
+  pub trusted_cidrs: Array(IpCidr)
+  pub jobs: Array(PeriodicJob)
+  pub stop_hooks: Array(fn())
+  ws_sessions: sync.Mutex(WsSessionMap)
+  closed: sync.AtomicBool
+
+  pub fn initialize(
+    self.services,
+    self.connections,
+    self.max_body_size,
+    self.default_query_limit,
+    self.max_query_limit,
+    self.default_serializer,
+    self.trust_mode,
+    self.trusted_cidrs,
+    self.jobs,
+    self.stop_hooks,
+    self.ws_sessions,
+    self.closed
+  ) {
+  }
+
+  pub fn create_indexes: Void | ServiceError {
+    for p in self.services.keys() {
+      if svc = self.services.get(p) {
+        svc.service.create_indexes()?
+      }
+    }
+    nil
+  }
+
+  pub fn close {
+    if !self.closed.compare_exchange(false, true) {
+      return
+    }
+    // Run on_stop hooks in reverse (LIFO) order, matching `defer`.
+    i = self.stop_hooks.size - 1
+    while i >= 0 {
+      hook = self.stop_hooks[i]
+      (hook)()
+      i -= 1
+    }
+    self.connections.close_all()
+    for p in self.services.keys() {
+      if svc = self.services.get(p) {
+        svc.service.close()
+      }
+    }
+  }
+
+  pub fn make_dispatcher: CallHandler {
+    app = self
+    (
+      target_path: String,
+      target_method: Method,
+      data: Record,
+      params: ParamsView,
+      headers: HeadersView,
+      explicit_id: String?,
+      child_store: Record
+    ): Result | ServiceError {
+      resolved = resolve_route_path(target_path, (p: String): Bool { app.services.has(p) })
+      if rr = resolved {
+        if svc = app.services.get(rr.service_path) {
+          rid: String? = if e = explicit_id { e } else { rr.resource_id }
+          ic = Context.new(
+            svc.path,
+            target_method,
+            http_method: "INTERNAL",
+            remote_ip: "127.0.0.1",
+            provider: :internal,
+            id: rid,
+            params: params,
+            headers: headers,
+            data: data,
+            default_query_limit: app.default_query_limit,
+            max_query_limit: app.max_query_limit,
+            dispatcher: app.make_dispatcher()
+          )
+          ic.store = child_store
+          app.dispatch(svc, ic)
+          if err = ic.error {
+            return err
+          }
+          return ic.result
+        }
+      }
+      ServiceError.not_found("Service not found: ${target_path}")
+    }
+  }
+
+  pub fn dispatch(svc: MountedService, ctx: Context) {
+    pipe = svc.pipelines.for_method(ctx.method)
+
+    bef = run_before(pipe, ctx)
+    if !bef.ok {
+      start_err = if bef.stopped_in_app { pipe.error_svc_len } else { 0 }
+      run_errors(pipe, ctx, start_err)
+      return
+    }
+
+    method_ran = false
+    if !ctx.result_set {
+      if res = svc.service.call_method(ctx) {
+        ctx.set_result(res)
+        method_ran = true
+      } else err {
+        ctx.error = err
+        run_errors(pipe, ctx, 0)
+        return
+      }
+    }
+    ctx.set_phase(:after)
+
+    if !run_phase(pipe.after_rules, ctx, :after) {
+      run_errors(pipe, ctx, 0)
+      return
+    }
+
+    if method_ran {
+      if !run_phase(pipe.after_commit_rules, ctx, :after_commit) {
+        run_errors(pipe, ctx, 0)
+        return
+      }
+    }
+  }
+
+  pub fn handle_http(req: http.Request, provider: Provider = :rest): http.Response {
+    in_kind = serializer_from_header(req.header("Content-Type")) ?? self.default_serializer
+    out_kind = serializer_from_header(req.header("Accept")) ?? in_kind
+
+    app = self
+    rr = resolve_route_path(req.path, (p: String): Bool { app.services.has(p) })
+    if r = rr {
+      svc = self.services.get(r.service_path) ?? return write_error_response(ServiceError.not_found(), out_kind)
+      has_id = if _ = r.resource_id { true } else { false }
+      m_opt = resolve_http_method(req.method, has_id)
+      if m = m_opt {
+        body = req.body()
+        if self.max_body_size > 0 && body.size > self.max_body_size {
+          return write_error_response(ServiceError.payload_too_large(), out_kind)
+        }
+        data = if d = decode_body(in_kind, body) {
+          d
+        } else err {
+          return write_error_response(err, out_kind)
+        }
+        hv = headers_view_from_http(req)
+        pv = params_view_from_http(req)
+        rip = resolve_remote_ip(req.peer(), hv, self.trust_mode, self.trusted_cidrs)
+        ctx = Context.new(
+          svc.path,
+          m,
+          http_method: req.method,
+          remote_ip: rip,
+          provider: provider,
+          id: r.resource_id,
+          params: pv,
+          headers: hv,
+          data: data,
+          default_query_limit: self.default_query_limit,
+          max_query_limit: self.max_query_limit,
+          dispatcher: self.make_dispatcher()
+        )
+        self.dispatch(svc, ctx)
+        return write_response(ctx, out_kind)
+      }
+      return write_error_response(ServiceError.method_not_allowed(), out_kind)
+    }
+    write_error_response(ServiceError.not_found(), out_kind)
+  }
+
+  pub fn ws_open_session(ws_id: Int, sock: PushSocket, req: http.Request): String {
+    cid = random.uuid4()
+    hv = headers_view_from_http(req)
+    rip = resolve_remote_ip(req.peer(), hv, self.trust_mode, self.trusted_cidrs)
+    hjson = if s = json_codec.encode_record(hv.to_record()) { s } else _ { "{}" }
+    sd = WsSessionData { conn_id: cid, remote_ip: rip, headers_json: hjson, store_json: "{}" }
+    self.ws_sessions.with (st) {
+      st.by_ws_id[ws_id] = sd
+    }
+    self.connections.register(cid, sock)
+    cid
+  }
+
+  pub fn ws_close_session(ws_id: Int) {
+    found = self.ws_sessions.with (st): String? {
+      if sd = st.by_ws_id.get(ws_id) {
+        st.by_ws_id.delete(ws_id)
+        return sd.conn_id
+      }
+      nil
+    }
+    if cid = found {
+      self.connections.unregister(cid)
+    }
+  }
+
+  pub fn ws_process_text(ws_id: Int, text: String): String {
+    if self.max_body_size > 0 && text.size > self.max_body_size {
+      return "{\"error\":{\"message\":\"Payload Too Large\",\"status\":413}}"
+    }
+    frame = if r = json_codec.decode_record(text) {
+      r
+    } else _ {
+      return "{\"error\":{\"message\":\"Malformed JSON\",\"status\":400}}"
+    }
+    req_id: AnyData = if v = frame.get("id") { v } else { nil }
+    method_name = dig_str(frame, "method") ?? ""
+    path_raw = dig_str(frame, "path") ?? ""
+    m = parse_ws_method(method_name) ?? return encode_ws_error(req_id, ServiceError.bad_request("Unsupported method: ${method_name}"))
+
+    app = self
+    rr = resolve_route_path(path_raw, (p: String): Bool { app.services.has(p) })
+    if r = rr {
+      svc = self.services.get(r.service_path) ?? return encode_ws_error(req_id, ServiceError.not_found())
+      rid = r.resource_id
+      if rid_v = frame.get("resource_id") {
+        switch rid_v {
+          case s: String { rid = s }
+          case n: Int { rid = "${n}" }
+          else { return encode_ws_error(req_id, ServiceError.bad_request("resource_id must be a string or integer")) }
+        }
+      }
+      if m == :create || m == :find {
+        if _ = rid {
+          return encode_ws_error(req_id, ServiceError.bad_request("${m.to_s()} does not accept a resource id"))
+        }
+      }
+      data = empty_record()
+      if dv = frame.get("data") {
+        switch dv {
+          case h: Hash(String, AnyData) { data = h }
+          else { return encode_ws_error(req_id, ServiceError.bad_request("data must be an object")) }
+        }
+      }
+      p_hash = Hash(String, String).new()
+      if pv = frame.get("params") {
+        switch pv {
+          case h: Hash(String, AnyData) {
+            for k in h.keys() {
+              if v = h.get(k) {
+                switch v {
+                  case s: String { p_hash[k] = s }
+                  case n: Int { p_hash[k] = "${n}" }
+                  case f: Float64 {
+                    if f.is_finite() {
+                      p_hash[k] = "${f}"
+                    } else {
+                      return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a finite scalar"))
+                    }
+                  }
+                  case b: Bool { p_hash[k] = if b { "true" } else { "false" } }
+                  else { return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar")) }
+                }
+              } else {
+                return encode_ws_error(req_id, ServiceError.bad_request("params.${k} must be a scalar"))
+              }
+            }
+          }
+          else { return encode_ws_error(req_id, ServiceError.bad_request("params must be an object")) }
+        }
+      }
+
+      sd_opt = self.ws_sessions.with (st): WsSessionData? { st.by_ws_id.get(ws_id) }
+      sd = sd_opt ?? return encode_ws_error(req_id, ServiceError.unauthorized("WebSocket session closed"))
+      hv = HeadersView.empty()
+      if hr = json_codec.decode_record(sd.headers_json) {
+        for k in hr.keys() {
+          if v = hr.get(k) {
+            switch v {
+              case s: String { hv.set(k, s) }
+              else { }
+            }
+          }
+        }
+      } else _ { }
+      store = if sr = json_codec.decode_record(sd.store_json) { sr } else _ { empty_record() }
+
+      ctx = Context.new(
+        svc.path,
+        m,
+        http_method: http_verb_for(m),
+        remote_ip: sd.remote_ip,
+        provider: :websocket,
+        id: rid,
+        params: ParamsView.from_hash(p_hash),
+        headers: hv,
+        data: data,
+        default_query_limit: self.default_query_limit,
+        max_query_limit: self.max_query_limit,
+        dispatcher: self.make_dispatcher(),
+        connection_id: sd.conn_id
+      )
+      ctx.store = store
+      self.dispatch(svc, ctx)
+
+      new_sjson = if s = json_codec.encode_record(ctx.store) { s } else _ { "{}" }
+      updated = WsSessionData { conn_id: sd.conn_id, remote_ip: sd.remote_ip, headers_json: sd.headers_json, store_json: new_sjson }
+      self.ws_sessions.with (st) {
+        if st.by_ws_id.has(ws_id) {
+          st.by_ws_id[ws_id] = updated
+        }
+      }
+
+      if err = ctx.error {
+        return encode_ws_error(req_id, err)
+      }
+      return encode_ws_ok(req_id, ctx.result)
+    }
+    encode_ws_error(req_id, ServiceError.not_found())
+  }
+
+  pub fn mount_server(srv: http.Server, provider: Provider = :rest): http.Server {
+    app = self
+    _ = srv.fallback((req: http.Request): http.Response {
+      app.handle_http(req, provider)
+    })
+    _ = srv.websocket_open_fallback((conn: http.WsConn, req: http.Request) {
+      _ = app.ws_open_session(conn.id(), ws_push_socket(conn.sender()), req)
+    })
+    _ = srv.websocket_fallback((conn: http.WsConn, msg: http.WsMessage) {
+      if !msg.is_text {
+        _ = conn.send_text("{\"error\":{\"message\":\"Binary frames are not supported\",\"status\":400}}")
+        return
+      }
+      txt = msg.text() ?? ""
+      reply = app.ws_process_text(conn.id(), txt)
+      _ = conn.send_text(reply)
+    })
+    _ = srv.websocket_close_fallback((conn: http.WsConn, code: Int, reason: String) {
+      _ = code
+      _ = reason
+      app.ws_close_session(conn.id())
+    })
+    srv
+  }
+
+  pub fn start_jobs(stop_flag: sync.AtomicBool): sync.Channel(Int) {
+    n = self.jobs.size
+    done = sync.Channel(Int).new(if n > 0 { n } else { 1 })
+    for job in self.jobs {
+      j = job
+      flag = stop_flag
+      dn = done
+      _ = spawn {
+        step_ms = 50
+        iv_ms = j.interval.in_ms()
+        if iv_ms <= 0 { iv_ms = 1 }
+        while !flag.load() {
+          waited = 0
+          while waited < iv_ms && !flag.load() {
+            rem = iv_ms - waited
+            chunk = if rem < step_ms { rem } else { step_ms }
+            time.sleep_ms(chunk)
+            waited += chunk
+          }
+          if flag.load() {
+            break
+          }
+          (j.task)()
+        }
+        _ = dn.send(1)
+      }
+    }
+    done
+  }
+
+  pub fn listen(
+    port: Int = 3000,
+    host: String = "0.0.0.0",
+    unix_socket: String? = nil,
+    loops: Int = 0,
+    shutdown_timeout: time.Duration = time.Duration.seconds(10)
+  ): Void | BuildError {
+    self.create_indexes() else e {
+      return BuildError { msg: "create_indexes failed: ${e.message()}" }
+    }
+    mb = if self.max_body_size > 0 { self.max_body_size } else { 1048576 }
+    st_ms = shutdown_timeout.in_ms()
+    if st_ms <= 0 { st_ms = 10000 }
+
+    srv = http.listen(port, host: host, max_body: mb, loops: loops, max_message: mb) else e {
+      return BuildError { msg: "listen failed: ${e.message}" }
+    }
+    _ = srv.shutdown_timeout(st_ms)
+    _ = self.mount_server(srv, provider: :rest)
+    tcp_closer = srv.closer()
+
+    unix_closer_ch = sync.Channel(http.ServerCloser?).new(1)
+    unix_err_ch = sync.Channel(String?).new(1)
+    unix_done = sync.Channel(Bool).new(1)
+    has_unix = false
+    if upath = unix_socket {
+      has_unix = true
+      app_u = self
+      uch = unix_closer_ch
+      uech = unix_err_ch
+      udone = unix_done
+      _ = spawn {
+        if us = http.listen_unix(upath, max_body: mb, max_message: mb, mode: 384) {
+          _ = us.shutdown_timeout(st_ms)
+          _ = app_u.mount_server(us, provider: :local)
+          _ = uch.send(us.closer())
+          _ = uech.send(nil)
+          us.serve()
+          _ = udone.send(true)
+        } else e {
+          _ = uch.send(nil)
+          _ = uech.send(e.message)
+          _ = udone.send(false)
+        }
+      }
+    }
+    unix_closer: http.ServerCloser? = nil
+    if has_unix {
+      unix_closer = unix_closer_ch.recv() ?? nil
+      uerr = unix_err_ch.recv() ?? nil
+      if msg = uerr {
+        tcp_closer.close()
+        _ = unix_done.recv()
+        return BuildError { msg: "unix_socket listen failed: ${msg}" }
+      }
+    }
+
+    stop_flag = sync.AtomicBool.new(false)
+    jobs_done = self.start_jobs(stop_flag)
+    job_count = self.jobs.size
+
+    sigs = process.notify([:int, :term])
+    app_ref = self
+    _ = spawn {
+      _ = sigs.recv()
+      app_ref.connections.close_all()
+      tcp_closer.close()
+      if uc = unix_closer {
+        uc.close()
+      }
+    }
+
+    srv.serve()
+
+    if has_unix {
+      if uc = unix_closer {
+        uc.close()
+      }
+      _ = unix_done.recv()
+    }
+
+    stop_flag.store(true)
+    for _i in 0..job_count {
+      _ = _i
+      _ = jobs_done.recv()
+    }
+    self.close()
+  }
+}
+
+pub class App {
+  services: Array(ServiceConfig) = []
+  rules: RuleSet = RuleSet.new()
+  max_body_val: Int = 1048576
+  default_limit_val: Int? = nil
+  max_limit_val: Int? = nil
+  default_ser_val: SerializerKind = :json
+  trust_mode_val: TrustMode = :none
+  trusted_cidrs_val: Array(IpCidr) = []
+  conns_val: Connections? = nil
+  jobs_val: Array(PeriodicJob) = []
+  stop_hooks_val: Array(fn()) = []
+  errors: Array(String) = []
+
+  pub fn initialize {
+  }
+
+  pub fn max_body_size(bytes: Int): App {
+    if bytes < 0 {
+      self.errors.push("max_body_size must be >= 0")
+    } else {
+      self.max_body_val = bytes
+    }
+    self
+  }
+
+  pub fn default_query_limit(n: Int): App {
+    if n < 0 {
+      self.errors.push("default_query_limit must be >= 0")
+    } else {
+      self.default_limit_val = n
+    }
+    self
+  }
+
+  pub fn max_query_limit(n: Int): App {
+    if n < 0 {
+      self.errors.push("max_query_limit must be >= 0")
+    } else {
+      self.max_limit_val = n
+    }
+    self
+  }
+
+  pub fn default_serializer(kind: SerializerKind): App {
+    self.default_ser_val = kind
+    self
+  }
+
+  pub fn connections(c: Connections): App {
+    self.conns_val = c
+    self
+  }
+
+  pub fn trust_proxies(mode: TrustMode, cidrs: Array(String) = []): App {
+    self.trust_mode_val = mode
+    parsed: Array(IpCidr) = []
+    for raw in cidrs {
+      if c = parse_cidr(raw) {
+        parsed.push(c)
+      } else {
+        self.errors.push("invalid trusted proxy CIDR: '${raw}'")
+      }
+    }
+    self.trusted_cidrs_val = parsed
+    self
+  }
+
+  pub fn mount(
+    path: String,
+    service: Service,
+    validate: Bool = true,
+    setup: (fn(ServiceConfig))? = nil
+  ): App {
+    norm = normalize_path(path)
+    for existing in self.services {
+      if existing.path == norm {
+        self.errors.push("service already mounted at '${norm}'")
+        return self
+      }
+    }
+    cfg = ServiceConfig.new(norm, service, auto_validate: validate)
+    if cb = setup {
+      (cb)(cfg)
+    }
+    if cfg.auto_validate {
+      if sc = service.schema {
+        _ = cfg.rules.before(alumna.rules.validate(sc), on: :write)
+      }
+    }
+    for e in cfg.build_errors {
+      self.errors.push(e)
+    }
+    self.services.push(cfg)
+    self
+  }
+
+  pub fn memory(
+    path: String,
+    schema: Schema? = nil,
+    validate: Bool = true,
+    setup: (fn(ServiceConfig))? = nil
+  ): App {
+    self.mount(path, Service.memory(schema: schema), validate: validate, setup: setup)
+  }
+
+  pub fn sqlite(
+    path: String,
+    db_path: String,
+    table: String = "records",
+    schema: Schema? = nil,
+    validate: Bool = true,
+    setup: (fn(ServiceConfig))? = nil
+  ): App {
+    norm = normalize_path(path)
+    for existing in self.services {
+      if existing.path == norm {
+        self.errors.push("service path '${norm}' is already mounted")
+        return self
+      }
+    }
+    if sq = SqliteService.open(db_path, table: table, schema: schema) {
+      return self.mount(path, sq.to_service(), validate: validate, setup: setup)
+    } else e {
+      self.errors.push("sqlite('${path}'): ${e.message()}")
+      return self
+    }
+  }
+
+  pub fn action(
+    path: String,
+    on: Method = :create,
+    handler: fn(Context): Record | ServiceError = (ctx: Context): Record | ServiceError {
+      _ = ctx
+      empty_record()
+    }
+  ): App {
+    self.mount(path, Service.action(on: on, handler: handler), validate: false)
+  }
+
+  pub fn before(rule: Rule, on: ScopeSpec = :all): App {
+    _ = self.rules.before(rule, on: on)
+    self
+  }
+
+  pub fn before_all(rules: Array(Rule), on: ScopeSpec = :all): App {
+    _ = self.rules.before_all(rules, on: on)
+    self
+  }
+
+  pub fn after(rule: Rule, on: ScopeSpec = :all): App {
+    _ = self.rules.after(rule, on: on)
+    self
+  }
+
+  pub fn after_all(rules: Array(Rule), on: ScopeSpec = :all): App {
+    _ = self.rules.after_all(rules, on: on)
+    self
+  }
+
+  pub fn after_commit(rule: Rule, on: ScopeSpec = :all): App {
+    _ = self.rules.after_commit(rule, on: on)
+    self
+  }
+
+  pub fn after_commit_all(rules: Array(Rule), on: ScopeSpec = :all): App {
+    _ = self.rules.after_commit_all(rules, on: on)
+    self
+  }
+
+  pub fn on_error(rule: Rule, on: ScopeSpec = :all): App {
+    _ = self.rules.on_error(rule, on: on)
+    self
+  }
+
+  pub fn on_error_all(rules: Array(Rule), on: ScopeSpec = :all): App {
+    _ = self.rules.on_error_all(rules, on: on)
+    self
+  }
+
+  pub fn cors(
+    origins: Array(String) = ["*"],
+    methods: Array(String) = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    headers: Array(String) = ["Content-Type", "Authorization"],
+    credentials: Bool = false,
+    max_age: time.Duration = time.Duration.seconds(86400)
+  ): App {
+    has_star = false
+    for o in origins {
+      if o == "*" { has_star = true }
+    }
+    if has_star && credentials {
+      self.errors.push("cors: wildcard origin '*' cannot be combined with credentials: true")
+      return self
+    }
+    r = alumna.rules.cors(origins: origins, methods: methods, headers: headers, credentials: credentials, max_age: max_age)
+    _ = self.rules.before(r, on: [:all, :options])
+    self
+  }
+
+  pub fn logger(sink: fn(String) =(line: String) { puts(line) }): App {
+    r = alumna.rules.logger(sink)
+    _ = self.rules.before(r, on: :all)
+    _ = self.rules.after(r, on: :all)
+    _ = self.rules.on_error(r, on: :all)
+    self
+  }
+
+  pub fn rate_limit(
+    limit: Int,
+    window: time.Duration = time.Duration.seconds(60),
+    store: RateLimitStore? = nil,
+    key_fn: (fn(Context): String)? = nil
+  ): App {
+    if limit <= 0 || !window.is_positive() {
+      self.errors.push("rate_limit: limit and window must be positive")
+      return self
+    }
+    _ = self.rules.before(alumna.rules.rate_limit(limit, window: window, store: store, key_fn: key_fn), on: :all)
+    self
+  }
+
+  pub fn jwt(
+    secret: String,
+    store_key: String = "jwt",
+    header: String = "authorization",
+    scheme: String = "Bearer",
+    required: Bool = true,
+    skip_providers: Array(Provider) = [:internal, :local],
+    leeway: time.Duration = time.Duration.zero(),
+    iss: String? = nil,
+    aud: String? = nil,
+    on: ScopeSpec = :all
+  ): App {
+    if secret.size == 0 {
+      self.errors.push("jwt: secret must not be empty")
+      return self
+    }
+    if leeway.is_negative() {
+      self.errors.push("jwt: leeway must be >= 0")
+      return self
+    }
+    _ = self.rules.before(
+      alumna.rules.jwt_rule(secret, store_key: store_key, header: header, scheme: scheme, required: required, skip_providers: skip_providers, leeway: leeway, iss: iss, aud: aud),
+      on: on
+    )
+    self
+  }
+
+  pub fn session(sessions: Session, required: Bool = true, on: ScopeSpec = :all): App {
+    _ = self.rules.before(sessions.rule(required: required), on: on)
+    self
+  }
+
+  pub fn every(interval: time.Duration, task: fn()): App {
+    if !interval.is_positive() {
+      self.errors.push("every: interval must be positive")
+      return self
+    }
+    self.jobs_val.push(PeriodicJob.new(interval, task))
+    self
+  }
+
+  pub fn on_stop(hook: fn()): App {
+    self.stop_hooks_val.push(hook)
+    self
+  }
+
+  pub fn compile: CompiledApp | BuildError {
+    if self.errors.size > 0 {
+      return BuildError { msg: self.errors.join("; ") }
+    }
+    map = Hash(String, MountedService).new()
+    for cfg in self.services {
+      pipes = compile_pipelines(self.rules, cfg.rules)
+      map[cfg.path] = MountedService.new(cfg.path, cfg.service, pipes)
+    }
+    jobs_copy: Array(PeriodicJob) = []
+    for j in self.jobs_val { jobs_copy.push(j) }
+    stops_copy: Array(fn()) = []
+    for h in self.stop_hooks_val { stops_copy.push(h) }
+    cidrs_copy: Array(IpCidr) = []
+    for c in self.trusted_cidrs_val { cidrs_copy.push(c) }
+    conns = self.conns_val ?? Connections.memory()
+    CompiledApp.new(
+      map,
+      conns,
+      self.max_body_val,
+      self.default_limit_val,
+      self.max_limit_val,
+      self.default_ser_val,
+      self.trust_mode_val,
+      cidrs_copy,
+      jobs_copy,
+      stops_copy,
+      sync.Mutex(WsSessionMap).new(WsSessionMap.new()),
+      sync.AtomicBool.new(false)
+    )
+  }
+
+  pub fn listen(
+    port: Int = 3000,
+    host: String = "0.0.0.0",
+    unix_socket: String? = nil,
+    loops: Int = 0,
+    shutdown_timeout: time.Duration = time.Duration.seconds(10)
+  ): Void | BuildError {
+    compiled = self.compile()?
+    compiled.listen(port, host: host, unix_socket: unix_socket, loops: loops, shutdown_timeout: shutdown_timeout)
+  }
+}

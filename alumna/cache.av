@@ -1,0 +1,237 @@
+// Store-neutral `Cache` handle (`const class`) and bounded in-memory `MemoryCache`.
+
+import alumna.error { StoreError }
+import std.sync
+import std.time
+
+pub const class Cache {
+  pub get_fn: fn(String): Bytes? | StoreError
+  pub set_fn: fn(String, Bytes, time.Duration): Void | StoreError
+  pub set_nx_fn: fn(String, Bytes, time.Duration): Bool | StoreError
+  pub delete_fn: fn(String): Void | StoreError
+  pub incr_fn: fn(String): Int | StoreError
+
+  pub fn initialize(self.get_fn, self.set_fn, self.set_nx_fn, self.delete_fn, self.incr_fn) {
+  }
+
+  pub fn self.memory(cleanup_every: Int = 1024, max_entries: Int = 100000): Cache {
+    MemoryCache.new(cleanup_every: cleanup_every, max_entries: max_entries).to_cache()
+  }
+
+  pub fn get(key: String): Bytes? | StoreError {
+    (self.get_fn)(key)
+  }
+
+  pub fn set(key: String, value: Bytes, ttl: time.Duration): Void | StoreError {
+    (self.set_fn)(key, value, ttl)
+  }
+
+  pub fn set_nx(key: String, value: Bytes, ttl: time.Duration): Bool | StoreError {
+    (self.set_nx_fn)(key, value, ttl)
+  }
+
+  pub fn delete(key: String): Void | StoreError {
+    (self.delete_fn)(key)
+  }
+
+  pub fn incr(key: String): Int | StoreError {
+    (self.incr_fn)(key)
+  }
+}
+
+struct CacheEntry {
+  pub value: Bytes
+  pub expires_at: Int // monotonic ms; 0 means no expiry
+}
+
+class CacheState {
+  pub map: Hash(String, CacheEntry) = Hash(String, CacheEntry).new()
+  pub ops: Int = 0
+
+  pub fn initialize {
+  }
+
+  pub fn prune(now: Int) {
+    expired: Array(String) = []
+    for k in self.map.keys() {
+      if e = self.map.get(k) {
+        if e.expires_at > 0 && e.expires_at <= now {
+          expired.push(k)
+        }
+      }
+    }
+    for k in expired {
+      self.map.delete(k)
+    }
+  }
+
+  pub fn evict_one_expirable(skip_key: String): Bool {
+    for k in self.map.keys() {
+      if k != skip_key {
+        if e = self.map.get(k), e.expires_at > 0 {
+          self.map.delete(k)
+          return true
+        }
+      }
+    }
+    false
+  }
+
+  pub fn evict_one_any(skip_key: String) {
+    for k in self.map.keys() {
+      if k != skip_key {
+        self.map.delete(k)
+        return
+      }
+    }
+  }
+}
+
+const max_cache_ttl_ms = 3153600000000 // 100 years in ms
+
+fn clamp_ttl_ms(d: time.Duration): Int {
+  ms = d.in_ms()
+  if ms > max_cache_ttl_ms {
+    return max_cache_ttl_ms
+  }
+  ms
+}
+
+fn clone_bytes(b: Bytes): Bytes {
+  buf = Buf.new(b.size)
+  buf.push_bytes(b)
+  buf.to_bytes()
+}
+
+pub const class MemoryCache {
+  state: sync.Mutex(CacheState)
+  cleanup_every: Int
+  max_entries: Int
+
+  pub fn initialize(cleanup_every: Int = 1024, max_entries: Int = 100000) {
+    self.state = sync.Mutex(CacheState).new(CacheState.new())
+    self.cleanup_every = if cleanup_every <= 0 { 1024 } else { cleanup_every }
+    self.max_entries = if max_entries <= 0 { 100000 } else { max_entries }
+  }
+
+  pub fn get(key: String): Bytes? | StoreError {
+    now = now_ms()
+    self.state.with (st): Bytes? {
+      if e = st.map.get(key) {
+        if e.expires_at > 0 && e.expires_at <= now {
+          st.map.delete(key)
+          return nil
+        }
+        return clone_bytes(e.value)
+      }
+      nil
+    }
+  }
+
+  pub fn set(key: String, value: Bytes, ttl: time.Duration): Void | StoreError {
+    if !ttl.is_positive() {
+      return StoreError { msg: "MemoryCache.set: ttl must be positive" }
+    }
+    now = now_ms()
+    deadline = now + clamp_ttl_ms(ttl)
+    val_copy = clone_bytes(value)
+    ce = self.cleanup_every
+    me = self.max_entries
+    self.state.with (st) {
+      st.ops += 1
+      if st.ops >= ce {
+        st.ops = 0
+        st.prune(now)
+      }
+      if !st.map.has(key) && st.map.size >= me {
+        st.prune(now)
+        if st.map.size >= me {
+          if !st.evict_one_expirable(key) {
+            st.evict_one_any(key)
+          }
+        }
+      }
+      st.map[key] = CacheEntry { value: val_copy, expires_at: deadline }
+    }
+    nil
+  }
+
+  pub fn set_nx(key: String, value: Bytes, ttl: time.Duration): Bool | StoreError {
+    if !ttl.is_positive() {
+      return StoreError { msg: "MemoryCache.set_nx: ttl must be positive" }
+    }
+    now = now_ms()
+    deadline = now + clamp_ttl_ms(ttl)
+    val_copy = clone_bytes(value)
+    ce = self.cleanup_every
+    me = self.max_entries
+    self.state.with (st): Bool {
+      st.ops += 1
+      if st.ops >= ce {
+        st.ops = 0
+        st.prune(now)
+      }
+      if e = st.map.get(key) {
+        if e.expires_at == 0 || e.expires_at > now {
+          return false
+        }
+      }
+      if !st.map.has(key) && st.map.size >= me {
+        st.prune(now)
+        if st.map.size >= me {
+          if !st.evict_one_expirable(key) {
+            st.evict_one_any(key)
+          }
+        }
+      }
+      st.map[key] = CacheEntry { value: val_copy, expires_at: deadline }
+      true
+    }
+  }
+
+  pub fn delete(key: String): Void | StoreError {
+    self.state.with (st) {
+      st.map.delete(key)
+    }
+    nil
+  }
+
+  pub fn incr(key: String): Int | StoreError {
+    now = now_ms()
+    me = self.max_entries
+    self.state.with (st): Int {
+      cur = 0
+      if e = st.map.get(key) {
+        if e.expires_at == 0 || e.expires_at > now {
+          if txt = String.from_utf8(e.value) {
+            if n = txt.to_i() {
+              cur = n
+            }
+          }
+        }
+      }
+      if !st.map.has(key) && st.map.size >= me {
+        st.prune(now)
+        if st.map.size >= me {
+          if !st.evict_one_expirable(key) {
+            st.evict_one_any(key)
+          }
+        }
+      }
+      nxt = cur + 1
+      st.map[key] = CacheEntry { value: "${nxt}".bytes, expires_at: 0 }
+      nxt
+    }
+  }
+
+  pub fn to_cache: Cache {
+    mc = self
+    Cache.new(
+      (k: String): Bytes? | StoreError { mc.get(k) },
+      (k: String, v: Bytes, ttl: time.Duration): Void | StoreError { mc.set(k, v, ttl) },
+      (k: String, v: Bytes, ttl: time.Duration): Bool | StoreError { mc.set_nx(k, v, ttl) },
+      (k: String): Void | StoreError { mc.delete(k) },
+      (k: String): Int | StoreError { mc.incr(k) }
+    )
+  }
+}

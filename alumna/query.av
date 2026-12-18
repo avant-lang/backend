@@ -1,14 +1,14 @@
-// Two-stage lazy Query parser and schema-typed filter coercion for Alumna.
-// Supports $limit, $skip, $sort, $select, and operators:
-// $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin (with `:name` enum shorthand).
+// Two-stage lazy Query parser & canonical SHA-256 query fingerprinter.
+// Pass 1: parse URL query params into raw conditions + $limit/$skip/$sort/$select.
+// Pass 2: typed_filters(schema) coerces raw strings to typed AnyData values.
 
-import core.types { AnyData }
-import schema.schema { FieldType, Schema }
-import service.error { ServiceError }
+import alumna.error { ServiceError }
+import alumna.schema { FieldType, Schema }
+import alumna.types { AnyData }
 import std.digest
 import std.time
 
-pub enum QueryOp {
+pub enum Op {
   eq
   ne
   gt
@@ -33,12 +33,12 @@ pub enum QueryOp {
 }
 
 pub struct RawCondition {
-  pub op: QueryOp
+  pub op: Op
   pub raw: String
 }
 
 pub struct TypedCondition {
-  pub op: QueryOp
+  pub op: Op
   pub val: AnyData
 }
 
@@ -49,7 +49,7 @@ pub struct SortKey {
 
 struct ParsedKey {
   pub field: String
-  pub op: QueryOp
+  pub op: Op
 }
 
 fn parse_bracket_op(raw_key: String): ParsedKey {
@@ -77,13 +77,13 @@ fn parse_bracket_op(raw_key: String): ParsedKey {
 
 fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
   switch kind {
-    case int_t {
+    case int {
       if n = raw.to_i() {
         return n
       }
       return ServiceError.bad_request("invalid integer value '${raw}'")
     }
-    case float_t {
+    case float {
       if f = raw.to_f() {
         if f.is_finite() {
           return f
@@ -91,12 +91,12 @@ fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
       }
       return ServiceError.bad_request("invalid float value '${raw}'")
     }
-    case bool_t {
+    case bool {
       if raw == "true" { return true }
       if raw == "false" { return false }
       return ServiceError.bad_request("invalid boolean value '${raw}'")
     }
-    case time_t {
+    case time {
       if tm = time.Time.parse_iso(raw) {
         return tm
       }
@@ -124,12 +124,12 @@ pub class Query {
     for (k, v) in entries {
       if k == "$limit" {
         if n = v.to_i() {
-          if n < 0 {
+          if n >= 0 {
+            q.limit = n
+          } else {
             if _ = q.parse_error { } else {
               q.parse_error = ServiceError.bad_request("$limit must be non-negative")
             }
-          } else {
-            q.limit = n
           }
         } else {
           if _ = q.parse_error { } else {
@@ -138,12 +138,12 @@ pub class Query {
         }
       } else if k == "$skip" {
         if n = v.to_i() {
-          if n < 0 {
+          if n >= 0 {
+            q.skip = n
+          } else {
             if _ = q.parse_error { } else {
               q.parse_error = ServiceError.bad_request("$skip must be non-negative")
             }
-          } else {
-            q.skip = n
           }
         } else {
           if _ = q.parse_error { } else {
@@ -162,7 +162,11 @@ pub class Query {
               colon = i
             }
           }
-          if colon > 0 {
+          if colon == 0 {
+            if _ = q.parse_error { } else {
+              q.parse_error = ServiceError.bad_request("invalid $sort field: '${trimmed}'")
+            }
+          } else if colon > 0 {
             fname = trimmed[..colon]
             dstr = trimmed[(colon + 1)..]
             if dstr == "-1" || dstr == "desc" {
@@ -223,7 +227,7 @@ pub class Query {
       target_kind: FieldType = :str
       if sc = schema {
         if fd = sc.find_field(field) {
-          if fd.kind == :array_t {
+          if fd.kind == :array {
             target_kind = fd.element_type ?? :str
           } else {
             target_kind = fd.kind
@@ -264,9 +268,6 @@ pub class Query {
     out
   }
 
-  // Canonical SHA-256 fingerprint used by Alumna.cache for `find` cache keys.
-  // Length-prefixes every field/operator/value/sort/select token so delimiters
-  // inside user values cannot collide with another query's fingerprint.
   pub fn fingerprint: String {
     buf = Buf.new()
     fkeys = self.filters.keys()

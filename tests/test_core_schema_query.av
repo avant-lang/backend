@@ -1,0 +1,148 @@
+// Tests for core types, JSON & MessagePack codecs, immutable Schema DSL,
+// coercion, validation constraints, and Query parsing/fingerprinting.
+
+import alumna { AnyData, CodecError, CustomFormat, FieldType, Method, Query, Record, Schema, ServiceError, clone_record, dig_array, dig_bool, dig_bytes, dig_float, dig_int, dig_record, dig_str, dig_time, empty_record }
+import alumna.json_codec
+import alumna.msgpack
+import std.testing
+import std.time
+
+fn main {
+  t = testing.Test.new()
+
+  t.test("types dig helpers and clone isolation", () {
+    now = time.now()
+    rec: Record = [
+      "s": "hello",
+      "i": 42,
+      "f": 3.5,
+      "b": true,
+      "t": now,
+      "bs": "ABC".bytes,
+      "sub": ["k": "v", "n": 7],
+      "arr": [1, 2, 3],
+    ]
+    t.check((dig_str(rec, "s") ?? "") == "hello", "dig_str top")
+    t.check((dig_str(rec, "sub.k") ?? "") == "v", "dig_str dot")
+    t.check((dig_int(rec, "i") ?? 0) == 42, "dig_int")
+    t.check((dig_float(rec, "f") ?? 0.0) == 3.5, "dig_float")
+    t.check((dig_float(rec, "i") ?? 0.0) == 42.0, "dig_float widens Int")
+    t.check((dig_bool(rec, "b") ?? false) == true, "dig_bool")
+    t.check(dig_time(rec, "t").is_some(), "dig_time")
+    t.check((dig_bytes(rec, "bs")?.size ?? 0) == 3, "dig_bytes")
+    t.check(dig_record(rec, "sub").is_some(), "dig_record")
+    t.check((dig_array(rec, "arr")?.size ?? 0) == 3, "dig_array")
+
+    cp = clone_record(rec)
+    cp["s"] = "mutated"
+    t.check((dig_str(rec, "s") ?? "") == "hello", "clone isolates mutations")
+    nil
+  })
+
+  t.test("JSON and MessagePack roundtrips and non-finite float / trailing-byte guards", () {
+    rec: Record = ["a": "hi", "n": -99, "f": 2.25, "b": true, "bin": "XY".bytes, "nested": ["x": 1]]
+    if js = json_codec.encode_record(rec) {
+      if dec = json_codec.decode_record(js) {
+        t.check((dig_str(dec, "a") ?? "") == "hi" && (dig_int(dec, "nested.x") ?? 0) == 1, "json roundtrip")
+      } else _ { t.check(false, "json decode failed") }
+    } else _ { t.check(false, "json encode failed") }
+
+    if mp = msgpack.encode_record(rec) {
+      if dec = msgpack.decode_record(mp) {
+        t.check((dig_str(dec, "a") ?? "") == "hi" && (dig_bytes(dec, "bin")?.size ?? 0) == 2, "msgpack roundtrip")
+      } else _ { t.check(false, "msgpack decode failed") }
+      // Trailing bytes rejected
+      buf = Buf.new()
+      buf.push_bytes(mp)
+      buf.push_byte(0)
+      t.check(if _ = msgpack.decode_record(buf.to_bytes()) { false } else e { e.message().contains("trailing") }, "msgpack rejects trailing bytes")
+    } else _ { t.check(false, "msgpack encode failed") }
+
+    // Non-finite floats rejected on both JSON and MessagePack encode
+    nan = 0.0 / 0.0
+    inf = 1.0 / 0.0
+    t.check(if _ = json_codec.encode_record(["v": nan]) { false } else _ { true }, "json rejects NaN")
+    t.check(if _ = msgpack.encode_record(["v": nan]) { false } else _ { true }, "msgpack rejects NaN")
+    t.check(if _ = msgpack.encode_record(["v": inf]) { false } else _ { true }, "msgpack rejects +Inf")
+    nil
+  })
+
+  t.test("immutable Schema DSL: defaults, min/max, one_of, pattern, coercion, UTF-8 length, $unset", () {
+    slug_fmt = CustomFormat.new("slug", (s: String): Bool {
+      for b in s.bytes {
+        if b >= 65 && b <= 90 { return false }
+      }
+      true
+    }, "must be lowercase")
+    sc = Schema.new()
+      .str("email", format: :email, unique: true)
+      .str("role", required: false, default: "member", one_of: ["member", "admin"])
+      .str("code", required: false, pattern: "^[A-Z]{2}-[0-9]+$")
+      .str("slug", required: false, custom_format: slug_fmt, max_length: 3)
+      .int("age", min: 0.0, max: 150.0)
+      .time("at")
+      .bytes("raw")
+      .str("title", required: true, required_on: [:create])
+      .str("owner", required: false, required_on: [:create, :update])
+      .index("role")
+      .index(["email", "role"], unique: true, partial: true)
+
+    t.check(sc.unique_fields.size == 1 && sc.unique_fields[0] == "email", "unique_fields precomputed")
+    t.check(sc.indexes.size == 2, "single and compound indexes recorded")
+
+    rec: Record = [
+      "email": "a@example.com",
+      "code": "AB-123",
+      "slug": "ééé",
+      "age": 30,
+      "at": "2026-06-01T12:00:00Z",
+      "raw": [65, 66],
+      "title": "hello",
+      "owner": "alice",
+    ]
+    errs = sc.validate(rec, :create)
+    t.check(errs.size == 0, "valid record passes")
+    t.check((dig_str(rec, "role") ?? "") == "member", "static default injected")
+    t.check(dig_time(rec, "at").is_some(), "ISO-8601 string coerced to Time")
+    t.check((dig_bytes(rec, "raw")?.size ?? 0) == 2, "int array coerced to Bytes")
+
+    // Constraint failures
+    bad: Record = [
+      "email": "not-email",
+      "role": "super",
+      "code": "bad",
+      "slug": "ABCD",
+      "age": 200,
+      "at": "not-a-time",
+      "raw": [256],
+      "title": "x",
+      "owner": "y",
+    ]
+    berrs = sc.validate(bad, :create)
+    t.check(berrs.size >= 7, "all invalid constraints reported")
+
+    // $unset respects required_on
+    t.check(sc.validate(["$unset": ["title": true]], :patch).size == 0, "$unset allows field required_on [:create]")
+    t.check(sc.validate(["$unset": ["owner": true]], :patch).size > 0, "$unset blocks field required_on [:create, :update]")
+    nil
+  })
+
+  t.test("Query parsing, strict $sort, limit caps, and order-invariant fingerprint", () {
+    q = Query.parse([("age[$gt]", "10"), ("age[$lt]", "20"), ("$sort", "age:-1"), ("$skip", "5"), ("$select", "email,age")])
+    q.apply_limit_caps(nil, 50)
+    t.check((q.limit ?? 0) == 50, "max_limit fallback applies when limit omitted")
+    t.check((q.skip ?? 0) == 5 && q.sort.size == 1 && q.sort[0].dir == -1, "skip and sort parsed")
+
+    q_rev = Query.parse([("age[$lt]", "20"), ("age[$gt]", "10"), ("$sort", "age:-1"), ("$skip", "5"), ("$select", "age,email")])
+    q_rev.apply_limit_caps(nil, 50)
+    t.check(q.fingerprint() == q_rev.fingerprint(), "fingerprint is order-invariant")
+
+    q_bad = Query.parse([("$sort", "age:sideways")])
+    t.check(if e = q_bad.parse_error { e.status == 400 } else { false }, "invalid $sort direction returns 400")
+    q_first = Query.parse([("$limit", "-1"), ("$sort", "age:sideways")])
+    t.check(if e = q_first.parse_error { e.msg.contains("$limit") } else { false }, "first parse error preserved")
+    nil
+  })
+
+  t.finish()
+}

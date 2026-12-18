@@ -1,12 +1,12 @@
-// HTTP Content Negotiation (JSON + MessagePack), Responder, Path/Method resolution,
-// and WebSocket RPC framing for Alumna.
+// HTTP REST routing, content negotiation (JSON / MessagePack),
+// response serialization, and header/param view adapters.
 
-import core.json_codec
-import core.msgpack
-import core.types { AnyData, Record, empty_record }
-import schema.schema { ServiceMethod }
-import service.context { HeadersView, ParamsView, RuleContext, ServiceResult, ascii_lower }
-import service.error { ServiceError }
+import alumna.context { Context, HeadersView, ParamsView, Result, ascii_lower }
+import alumna.error { ServiceError }
+import alumna.json_codec
+import alumna.msgpack
+import alumna.schema { Method }
+import alumna.types { Record, empty_record }
 import std.http
 
 pub enum SerializerKind {
@@ -21,64 +21,30 @@ pub enum SerializerKind {
   }
 }
 
+fn token_is_msgpack(tok: String): Bool {
+  tok == "application/msgpack" || tok == "application/x-msgpack" || tok == "application/vnd.msgpack"
+}
+
+fn token_is_json(tok: String): Bool {
+  tok == "application/json" || tok.ends_with("+json")
+}
+
 pub fn serializer_from_header(hdr: String?): SerializerKind? {
-  if raw = hdr {
-    if raw == "application/json" {
-      return :json
-    }
-    if raw == "application/msgpack" {
+  h = hdr ?? return nil
+  low = ascii_lower(h)
+  found_json = false
+  for part in low.split(",") {
+    semi = part.index_of(";") ?? part.size
+    media = part[..semi].strip()
+    if token_is_msgpack(media) {
       return :msgpack
     }
-    best_kind: SerializerKind? = nil
-    best_q = -1.0
-    for item in raw.split(",") {
-      parts = item.split(";")
-      if parts.size == 0 {
-        continue
-      }
-      media = ascii_lower(parts[0].strip())
-      kind: SerializerKind? = if media.contains("msgpack") {
-        :msgpack
-      } else if media.contains("json") {
-        :json
-      } else {
-        nil
-      }
-      if k = kind {
-        q = 1.0
-        valid_q = true
-        for pi in 1..parts.size {
-          param = parts[pi].strip()
-          eq = -1
-          for ci in 0..param.size {
-            if param[ci] == 61 {
-              eq = ci
-              break
-            }
-          }
-          if eq > 0 {
-            pk = ascii_lower(param[..eq].strip())
-            if pk == "q" {
-              pv = param[(eq + 1)..].strip()
-              if qv = pv.to_f() {
-                if qv.is_finite() && qv >= 0.0 && qv <= 1.0 {
-                  q = qv
-                } else {
-                  valid_q = false
-                }
-              } else {
-                valid_q = false
-              }
-            }
-          }
-        }
-        if valid_q && q > 0.0 && q > best_q {
-          best_q = q
-          best_kind = k
-        }
-      }
+    if token_is_json(media) {
+      found_json = true
     }
-    return best_kind
+  }
+  if found_json {
+    return :json
   }
   nil
 }
@@ -106,7 +72,7 @@ pub fn decode_body(kind: SerializerKind, body: Bytes): Record | ServiceError {
   }
 }
 
-pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes | CodecError {
+pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes | json_codec.CodecError {
   switch kind {
     case json {
       s = json_codec.encode_record(r)?
@@ -118,7 +84,7 @@ pub fn encode_record_for(kind: SerializerKind, r: Record): Bytes | CodecError {
   }
 }
 
-pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes | CodecError {
+pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes | json_codec.CodecError {
   switch kind {
     case json {
       s = json_codec.encode_records(rs)?
@@ -130,7 +96,7 @@ pub fn encode_records_for(kind: SerializerKind, rs: Array(Record)): Bytes | Code
   }
 }
 
-pub fn default_status_for(m: ServiceMethod): Int {
+pub fn default_status_for(m: Method): Int {
   switch m {
     case create { 201 }
     case remove { 204 }
@@ -150,7 +116,7 @@ pub fn write_error_response(err: ServiceError, out_kind: SerializerKind): http.R
   }
 }
 
-pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response {
+pub fn write_response(ctx: Context, out_kind: SerializerKind): http.Response {
   resp = if loc = ctx.http.location {
     st = ctx.http.status ?? 302
     http.Response.empty(st).header("Location", loc)
@@ -161,10 +127,10 @@ pub fn write_response(ctx: RuleContext, out_kind: SerializerKind): http.Response
     if st == 204 || st == 304 {
       http.Response.empty(st)
     } else {
-      bs_res: Bytes | CodecError = switch ctx.result.kind {
-        case record { encode_record_for(out_kind, ctx.result.rec) }
-        case list { encode_records_for(out_kind, ctx.result.list) }
-        case empty {
+      bs_res: Bytes | json_codec.CodecError = switch ctx.result {
+        case one (r) { encode_record_for(out_kind, r) }
+        case many (rs) { encode_records_for(out_kind, rs) }
+        case none {
           switch out_kind {
             case json { "{\"success\":true}".bytes }
             case msgpack {
@@ -216,14 +182,11 @@ pub struct ResolvedRoute {
   pub resource_id: String?
 }
 
-// Resolves `/items` -> ("/items", nil), `/items/42` -> ("/items", "42"),
-// or `/api/v1/users/42` -> ("/api/v1/users", "42").
 pub fn resolve_route_path(raw_path: String, has_service: fn(String): Bool): ResolvedRoute? {
   p = normalize_path(raw_path)
   if (has_service)(p) {
     return ResolvedRoute { service_path: p, resource_id: nil }
   }
-  // Find last '/' after index 0
   last_slash = -1
   for i in 1..p.size {
     if p[i] == 47 {
@@ -242,7 +205,7 @@ pub fn resolve_route_path(raw_path: String, has_service: fn(String): Bool): Reso
   nil
 }
 
-pub fn resolve_http_method(verb: String, has_id: Bool): ServiceMethod? {
+pub fn resolve_http_method(verb: String, has_id: Bool): Method? {
   if verb == "GET" {
     return if has_id { :get } else { :find }
   }
@@ -254,7 +217,7 @@ pub fn resolve_http_method(verb: String, has_id: Bool): ServiceMethod? {
   nil
 }
 
-pub fn parse_ws_method(name: String): ServiceMethod? {
+pub fn parse_ws_method(name: String): Method? {
   if name == "find" { return :find }
   if name == "get" { return :get }
   if name == "create" { return :create }
@@ -264,7 +227,7 @@ pub fn parse_ws_method(name: String): ServiceMethod? {
   nil
 }
 
-pub fn http_verb_for(m: ServiceMethod): String {
+pub fn http_verb_for(m: Method): String {
   switch m {
     case find { "GET" }
     case get { "GET" }
