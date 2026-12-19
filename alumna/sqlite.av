@@ -8,7 +8,7 @@ import alumna.json_codec
 import alumna.query { Op, SortKey, TypedCondition }
 import alumna.schema { FieldType, Schema }
 import alumna.service { Service, UniqueSpec, any_eq, collect_unique_specs, matches_condition, paginate_and_project, project_record, sort_records }
-import alumna.types { AnyData, Record, dig, empty_record }
+import alumna.types { AnyData, Record, dig, empty_record, normalize_record }
 import std.sqlite
 import std.sync
 import std.time
@@ -128,10 +128,22 @@ fn sql_err(r: SqlResult): ServiceError {
   ServiceError.internal(r.err_msg)
 }
 
+fn splice_json_id(obj_json: String, id_str: String): String {
+  if obj_json.size <= 2 {
+    return "{\"id\":\"${id_str}\"}"
+  }
+  "{\"id\":\"${id_str}\",${obj_json[1..]}"
+}
+
 class SqliteState {
   pub db_path: String
   pub table: String
   pub db: sqlite.Db? = nil
+  pub st_get: sqlite.Stmt? = nil
+  pub st_chk: sqlite.Stmt? = nil
+  pub st_ins: sqlite.Stmt? = nil
+  pub st_upd: sqlite.Stmt? = nil
+  pub st_del: sqlite.Stmt? = nil
   pub closed: Bool = false
 
   pub fn initialize(self.db_path, self.table) {
@@ -151,7 +163,7 @@ class SqliteState {
       _ = d.close()
       return ServiceError.internal("Internal database error")
     }
-    d.exec("PRAGMA journal_mode=WAL;") else _ {
+    d.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") else _ {
       _ = d.close()
       return ServiceError.internal("Internal database error")
     }
@@ -159,6 +171,41 @@ class SqliteState {
       _ = d.close()
       return ServiceError.internal("Internal database error")
     }
+    s_get = d.prepare("SELECT doc FROM ${self.table} WHERE id = ?") else _ {
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    s_chk = d.prepare("SELECT 1 FROM ${self.table} WHERE id = ?") else _ {
+      _ = s_get.close()
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    s_ins = d.prepare("INSERT INTO ${self.table} (doc) VALUES (?)") else _ {
+      _ = s_chk.close()
+      _ = s_get.close()
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    s_upd = d.prepare("UPDATE ${self.table} SET doc = ? WHERE id = ?") else _ {
+      _ = s_ins.close()
+      _ = s_chk.close()
+      _ = s_get.close()
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    s_del = d.prepare("DELETE FROM ${self.table} WHERE id = ?") else _ {
+      _ = s_upd.close()
+      _ = s_ins.close()
+      _ = s_chk.close()
+      _ = s_get.close()
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    self.st_get = s_get
+    self.st_chk = s_chk
+    self.st_ins = s_ins
+    self.st_upd = s_upd
+    self.st_del = s_del
     self.db = d
     d
   }
@@ -332,6 +379,26 @@ class SqliteState {
   pub fn close_now {
     if !self.closed {
       self.closed = true
+      if s = self.st_get {
+        _ = s.close()
+        self.st_get = nil
+      }
+      if s = self.st_chk {
+        _ = s.close()
+        self.st_chk = nil
+      }
+      if s = self.st_ins {
+        _ = s.close()
+        self.st_ins = nil
+      }
+      if s = self.st_upd {
+        _ = s.close()
+        self.st_upd = nil
+      }
+      if s = self.st_del {
+        _ = s.close()
+        self.st_del = nil
+      }
       if d = self.db {
         _ = d.close()
         self.db = nil
@@ -566,15 +633,12 @@ pub const class SqliteService {
   pub fn get(ctx: Context): Record? | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     row_id = parse_canonical_row_id(id_str) ?? return nil
-    tbl = self.table
     res = self.state.with (st): SqlResult {
-      db = st.ensure_db() else e {
+      _ = st.ensure_db() else e {
         return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
-      stmt = db.prepare("SELECT doc FROM ${tbl} WHERE id = ?") else _ {
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = stmt.close() }
+      stmt = st.st_get ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+      defer { _ = stmt.reset() }
       stmt.bind_int(1, row_id) else _ {
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
@@ -594,169 +658,152 @@ pub const class SqliteService {
   }
 
   pub fn create(ctx: Context): Record | ServiceError {
-    cand_json = json_codec.encode_record(ctx.data) else e {
+    out = normalize_record(ctx.data, strip_id: true)
+    cand_json = json_codec.encode_record(out) else e {
       return ServiceError.bad_request(e.message())
     }
-    tbl = self.table
     specs = self.unique_specs
     res = self.state.with (st): SqlResult {
       db = st.ensure_db() else e {
         return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
-      cand = json_codec.decode_record(cand_json) else e {
-        return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
-      }
+      ins = st.st_ins ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+      upd = st.st_upd ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       db.exec("BEGIN IMMEDIATE;") else _ {
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      switch st.check_unique(specs, cand_json, -1) {
-        case e: ServiceError {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+      if specs.size > 0 {
+        switch st.check_unique(specs, cand_json, -1) {
+          case e: ServiceError {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+          }
+          case dup: String {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+          }
+          case nil { }
         }
-        case dup: String {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
-        }
-        case nil { }
       }
-      ins = db.prepare("INSERT INTO ${tbl} (doc) VALUES (?)") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = ins.close() }
       ins.bind_text(1, "{}") else _ {
+        _ = ins.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       _ = ins.step() else err {
+        _ = ins.reset()
         _ = db.exec("ROLLBACK;")
         if err.message().contains("UNIQUE") {
           return SqlResult { ok: false, err_status: 422, err_msg: "Unique constraint violation" }
         }
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
+      _ = ins.reset()
       new_id = db.last_insert_rowid()
-      cand["id"] = "${new_id}"
-      final_json = json_codec.encode_record(cand) else e {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
-      }
-      upd = db.prepare("UPDATE ${tbl} SET doc = ? WHERE id = ?") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = upd.close() }
+      id_str = "${new_id}"
+      final_json = splice_json_id(cand_json, id_str)
       upd.bind_text(1, final_json) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       upd.bind_int(2, new_id) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       _ = upd.step() else err {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         if err.message().contains("UNIQUE") {
           return SqlResult { ok: false, err_status: 422, err_msg: "Unique constraint violation" }
         }
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
+      _ = upd.reset()
       db.exec("COMMIT;") else _ {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      SqlResult { ok: true, json: final_json }
+      SqlResult { ok: true, json: id_str }
     }
     if !res.ok { return sql_err(res) }
-    if rec = json_codec.decode_record(res.json) { rec } else _ {
-      ServiceError.internal("Failed to decode created record")
-    }
+    out["id"] = res.json
+    out
   }
 
   pub fn update(ctx: Context): Record | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     row_id = parse_canonical_row_id(id_str) ?? return ServiceError.not_found()
-    cand_json = json_codec.encode_record(ctx.data) else e {
+    out = normalize_record(ctx.data, override_id: id_str)
+    final_json = json_codec.encode_record(out) else e {
       return ServiceError.bad_request(e.message())
     }
-    tbl = self.table
     specs = self.unique_specs
     res = self.state.with (st): SqlResult {
       db = st.ensure_db() else e {
         return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
-      cand = json_codec.decode_record(cand_json) else e {
-        return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
-      }
+      chk = st.st_chk ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+      upd = st.st_upd ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       db.exec("BEGIN IMMEDIATE;") else _ {
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      chk = db.prepare("SELECT 1 FROM ${tbl} WHERE id = ?") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
       chk.bind_int(1, row_id) else _ {
-        _ = chk.close()
+        _ = chk.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       exists = chk.step() else _ {
-        _ = chk.close()
+        _ = chk.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      _ = chk.close()
+      _ = chk.reset()
       if !exists {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 404, err_msg: "Not found" }
       }
-      switch st.check_unique(specs, cand_json, row_id) {
-        case e: ServiceError {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+      if specs.size > 0 {
+        switch st.check_unique(specs, final_json, row_id) {
+          case e: ServiceError {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+          }
+          case dup: String {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+          }
+          case nil { }
         }
-        case dup: String {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
-        }
-        case nil { }
       }
-      cand["id"] = id_str
-      final_json = json_codec.encode_record(cand) else e {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
-      }
-      upd = db.prepare("UPDATE ${tbl} SET doc = ? WHERE id = ?") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = upd.close() }
       upd.bind_text(1, final_json) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       upd.bind_int(2, row_id) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       _ = upd.step() else err {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         if err.message().contains("UNIQUE") {
           return SqlResult { ok: false, err_status: 422, err_msg: "Unique constraint violation" }
         }
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
+      _ = upd.reset()
       db.exec("COMMIT;") else _ {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      SqlResult { ok: true, json: final_json }
+      SqlResult { ok: true }
     }
     if !res.ok { return sql_err(res) }
-    if rec = json_codec.decode_record(res.json) { rec } else _ {
-      ServiceError.internal("Failed to decode updated record")
-    }
+    out
   }
 
   pub fn patch(ctx: Context): Record | ServiceError {
@@ -765,39 +812,36 @@ pub const class SqliteService {
     delta_json = json_codec.encode_record(ctx.data) else e {
       return ServiceError.bad_request(e.message())
     }
-    tbl = self.table
     specs = self.unique_specs
     res = self.state.with (st): SqlResult {
       db = st.ensure_db() else e {
         return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
+      sel = st.st_get ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+      upd = st.st_upd ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       delta = json_codec.decode_record(delta_json) else e {
         return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
       }
       db.exec("BEGIN IMMEDIATE;") else _ {
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
-      sel = db.prepare("SELECT doc FROM ${tbl} WHERE id = ?") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
       sel.bind_int(1, row_id) else _ {
-        _ = sel.close()
+        _ = sel.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       found = sel.step() else _ {
-        _ = sel.close()
+        _ = sel.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       if !found {
-        _ = sel.close()
+        _ = sel.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 404, err_msg: "Not found" }
       }
       raw_doc = sel.col_text(0)
-      _ = sel.close()
+      _ = sel.reset()
       merged = json_codec.decode_record(raw_doc) else _ {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
@@ -821,37 +865,38 @@ pub const class SqliteService {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 400, err_msg: e.message() }
       }
-      switch st.check_unique(specs, final_json, row_id) {
-        case e: ServiceError {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+      if specs.size > 0 {
+        switch st.check_unique(specs, final_json, row_id) {
+          case e: ServiceError {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+          }
+          case dup: String {
+            _ = db.exec("ROLLBACK;")
+            return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+          }
+          case nil { }
         }
-        case dup: String {
-          _ = db.exec("ROLLBACK;")
-          return SqlResult { ok: false, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
-        }
-        case nil { }
       }
-      upd = db.prepare("UPDATE ${tbl} SET doc = ? WHERE id = ?") else _ {
-        _ = db.exec("ROLLBACK;")
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = upd.close() }
       upd.bind_text(1, final_json) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       upd.bind_int(2, row_id) else _ {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
       _ = upd.step() else err {
+        _ = upd.reset()
         _ = db.exec("ROLLBACK;")
         if err.message().contains("UNIQUE") {
           return SqlResult { ok: false, err_status: 422, err_msg: "Unique constraint violation" }
         }
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }
+      _ = upd.reset()
       db.exec("COMMIT;") else _ {
         _ = db.exec("ROLLBACK;")
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
@@ -867,15 +912,12 @@ pub const class SqliteService {
   pub fn remove(ctx: Context): Void | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     row_id = parse_canonical_row_id(id_str) ?? return ServiceError.not_found()
-    tbl = self.table
     res = self.state.with (st): SqlResult {
       db = st.ensure_db() else e {
         return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
       }
-      del = db.prepare("DELETE FROM ${tbl} WHERE id = ?") else _ {
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      defer { _ = del.close() }
+      del = st.st_del ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+      defer { _ = del.reset() }
       del.bind_int(1, row_id) else _ {
         return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
       }

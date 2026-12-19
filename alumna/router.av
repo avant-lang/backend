@@ -31,6 +31,12 @@ fn token_is_json(tok: String): Bool {
 
 pub fn serializer_from_header(hdr: String?): SerializerKind? {
   h = hdr ?? return nil
+  if h == "application/json" {
+    return :json
+  }
+  if h == "application/msgpack" {
+    return :msgpack
+  }
   low = ascii_lower(h)
   found_json = false
   for part in low.split(",") {
@@ -148,13 +154,15 @@ pub fn write_response(ctx: Context, out_kind: SerializerKind): http.Response {
     }
   }
 
-  if ctx.http.headers.size > 0 {
-    for k, v in ctx.http.headers {
+  if hm = ctx.http.headers_opt() {
+    for k, v in hm {
       resp = resp.header(k, v)
     }
   }
-  for ck in ctx.http.cookies {
-    resp = resp.header("Set-Cookie", ck.to_set_cookie_header())
+  if cks = ctx.http.cookies_opt() {
+    for ck in cks {
+      resp = resp.header("Set-Cookie", ck.to_set_cookie_header())
+    }
   }
   resp
 }
@@ -240,22 +248,7 @@ pub fn http_verb_for(m: Method): String {
 }
 
 pub fn headers_view_from_http(req: http.Request): HeadersView {
-  hs = req.headers()
-  m = Hash(String, String).new()
-  for i in 0..hs.count() {
-    k = hs.name_at(i) ?? ""
-    v = hs.value_at(i) ?? ""
-    if k.size > 0 {
-      lk = ascii_lower(k)
-      if prev = m.get(lk) {
-        sep = if lk == "cookie" { "; " } else { ", " }
-        m[lk] = "${prev}${sep}${v}"
-      } else {
-        m[lk] = v
-      }
-    }
-  }
-  HeadersView.new(m)
+  HeadersView.from_http(req.headers())
 }
 
 pub fn params_view_from_http(req: http.Request): ParamsView {

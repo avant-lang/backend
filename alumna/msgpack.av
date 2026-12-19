@@ -44,15 +44,10 @@ fn pack_any(p: msgpack.Packer, v: AnyData): Void | CodecError {
       }
     }
     case h: Hash(String, AnyData) {
-      keys = h.keys()
-      _ = p.start_map(keys.size)
-      for k in keys {
+      _ = p.start_map(h.size)
+      for k, val in h {
         p.write_str(k)
-        if val = h.get(k) {
-          pack_any(p, val)?
-        } else {
-          p.write_nil()
-        }
+        pack_any(p, val)?
       }
     }
   }
@@ -118,11 +113,11 @@ fn read_map(u: msgpack.Unpacker, depth: Int): Record | CodecError {
     return CodecError { msg: "Malformed MessagePack: map size exceeds limit" }
   }
   out = empty_record()
-  for i in 0..count {
-    kv = read_value(u, depth + 1)?
-    key = switch kv {
+  for _i in 0..count {
+    _ = _i
+    key = switch u.read_str() {
       case s: String { s }
-      else { return CodecError { msg: "Malformed MessagePack: map key must be a string" } }
+      case e: msgpack.MsgPackError { return mp_err_to_codec(e) }
     }
     val = read_value(u, depth + 1)?
     out[key] = val
@@ -210,4 +205,54 @@ pub fn decode_record(data: Bytes): Record | CodecError {
     case h: Hash(String, AnyData) { h }
     else { CodecError { msg: "Request body must be a MessagePack map" } }
   }
+}
+
+// Applies a MessagePack-encoded patch map atomically onto `target` without
+// allocating an intermediate Hash. Always applies `$unset` before field
+// assignments (order-independent), preserves `id`, and leaves `target`
+// untouched if decoding fails.
+pub fn apply_patch_record(target: Record, data: Bytes): Void | CodecError {
+  u = msgpack.unpacker(data)
+  count = switch u.read_map_len() {
+    case n: Int { n }
+    case e: msgpack.MsgPackError { return mp_err_to_codec(e) }
+  }
+  if count > max_container_items {
+    return CodecError { msg: "Malformed MessagePack: map size exceeds limit" }
+  }
+  unset_keys: Array(String) = []
+  set_entries: Array((String, AnyData)) = []
+  for _i in 0..count {
+    _ = _i
+    key = switch u.read_str() {
+      case s: String { s }
+      case e: msgpack.MsgPackError { return mp_err_to_codec(e) }
+    }
+    val = read_value(u, 1)?
+    if key == "$unset" {
+      switch val {
+        case uh: Hash(String, AnyData) {
+          for uk, _uv in uh {
+            _ = _uv
+            if uk != "id" {
+              unset_keys.push(uk)
+            }
+          }
+        }
+        else { }
+      }
+    } else if key != "id" {
+      set_entries.push((key, val))
+    }
+  }
+  if u.remaining() != 0 {
+    return CodecError { msg: "Malformed MessagePack: trailing bytes" }
+  }
+  for uk in unset_keys {
+    target.delete(uk)
+  }
+  for pair in set_entries {
+    target[pair.0] = pair.1
+  }
+  nil
 }

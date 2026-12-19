@@ -5,6 +5,7 @@ import alumna.error { ServiceError }
 import alumna.query { Query }
 import alumna.schema { Method }
 import alumna.types { AnyData, Record, dig_array, dig_bool, dig_bytes, dig_float, dig_int, dig_record, dig_str, dig_time, empty_record }
+import std.http
 import std.time
 
 pub enum Phase {
@@ -96,19 +97,50 @@ pub struct Cookie {
 pub class HttpOverrides {
   pub status: Int? = nil
   pub location: String? = nil
-  pub headers: Hash(String, String) = Hash(String, String).new()
-  pub cookies: Array(Cookie) = []
+  hdr_map: Hash(String, String)? = nil
+  ck_list: Array(Cookie)? = nil
 
   pub fn initialize {
   }
 
   pub fn set_header(name: String, value: String) {
-    self.headers[name] = value
+    if m = self.hdr_map {
+      m[name] = value
+    } else {
+      m = Hash(String, String).new()
+      m[name] = value
+      self.hdr_map = m
+    }
   }
 
   pub fn add_cookie(c: Cookie) {
-    self.cookies.push(c)
+    if arr = self.ck_list {
+      arr.push(c)
+    } else {
+      self.ck_list = [c]
+    }
   }
+
+  pub fn headers_opt: Hash(String, String)? { self.hdr_map }
+  pub fn cookies_opt: Array(Cookie)? { self.ck_list }
+}
+
+fn ascii_eq_icase(a: String, b: String): Bool {
+  if a.size != b.size {
+    return false
+  }
+  for i in 0..a.size {
+    ba = a[i]
+    bb = b[i]
+    if ba != bb {
+      la = if ba >= 65 && ba <= 90 { ba + 32 } else { ba }
+      lb = if bb >= 65 && bb <= 90 { bb + 32 } else { bb }
+      if la != lb {
+        return false
+      }
+    }
+  }
+  true
 }
 
 pub fn ascii_lower(s: String): String {
@@ -136,29 +168,72 @@ pub fn ascii_lower(s: String): String {
 }
 
 pub class HeadersView {
-  base: Hash(String, String)
+  base: Hash(String, String)? = nil
+  http_hdrs: http.Headers? = nil
   overlay: Hash(String, String)? = nil
 
   pub fn initialize(raw: Hash(String, String)) {
-    norm = Hash(String, String).new()
-    for k, v in raw {
-      norm[ascii_lower(k)] = v
+    if raw.size > 0 {
+      norm = Hash(String, String).new()
+      for k, v in raw {
+        norm[ascii_lower(k)] = v
+      }
+      self.base = norm
     }
-    self.base = norm
   }
 
   pub fn self.empty: HeadersView {
     HeadersView.new(Hash(String, String).new())
   }
 
+  pub fn self.from_http(hh: http.Headers): HeadersView {
+    hv = HeadersView.empty()
+    hv.http_hdrs = hh
+    hv
+  }
+
   pub fn get(name: String): String? {
-    key = ascii_lower(name)
     if ov = self.overlay {
+      key = ascii_lower(name)
       if ov.has(key) {
         return ov.get(key)
       }
     }
-    self.base.get(key)
+    if hh = self.http_hdrs {
+      n = hh.count()
+      first: String? = nil
+      buf: Buf? = nil
+      for i in 0..n {
+        k = hh.name_at(i) ?? ""
+        if k.size > 0 && k.size == name.size && ascii_eq_icase(k, name) {
+          v = hh.value_at(i) ?? ""
+          if f = first {
+            if b = buf {
+              sep = if ascii_eq_icase(name, "cookie") { "; " } else { ", " }
+              b.push_str(sep)
+              b.push_str(v)
+            } else {
+              nb = Buf.new(f.size + v.size + 4)
+              nb.push_str(f)
+              sep = if ascii_eq_icase(name, "cookie") { "; " } else { ", " }
+              nb.push_str(sep)
+              nb.push_str(v)
+              buf = nb
+            }
+          } else {
+            first = v
+          }
+        }
+      }
+      if b = buf {
+        return b.to_s()
+      }
+      return first
+    }
+    if b = self.base {
+      return b.get(ascii_lower(name))
+    }
+    nil
   }
 
   pub fn set(name: String, value: String) {
@@ -174,9 +249,31 @@ pub class HeadersView {
 
   pub fn to_record: Record {
     out = empty_record()
-    for k in self.base.keys() {
-      if v = self.base.get(k) {
-        out[k] = v
+    if hh = self.http_hdrs {
+      for i in 0..hh.count() {
+        k = hh.name_at(i) ?? ""
+        v = hh.value_at(i) ?? ""
+        if k.size > 0 {
+          lk = ascii_lower(k)
+          if prev = out.get(lk) {
+            switch prev {
+              case ps: String {
+                sep = if lk == "cookie" { "; " } else { ", " }
+                out[lk] = "${ps}${sep}${v}"
+              }
+              else { out[lk] = v }
+            }
+          } else {
+            out[lk] = v
+          }
+        }
+      }
+    }
+    if b = self.base {
+      for k in b.keys() {
+        if v = b.get(k) {
+          out[k] = v
+        }
       }
     }
     if ov = self.overlay {
@@ -191,9 +288,26 @@ pub class HeadersView {
 
   pub fn clone_snapshot: HeadersView {
     out = Hash(String, String).new()
-    for k in self.base.keys() {
-      if v = self.base.get(k) {
-        out[k] = v
+    if hh = self.http_hdrs {
+      for i in 0..hh.count() {
+        k = hh.name_at(i) ?? ""
+        v = hh.value_at(i) ?? ""
+        if k.size > 0 {
+          lk = ascii_lower(k)
+          if prev = out.get(lk) {
+            sep = if lk == "cookie" { "; " } else { ", " }
+            out[lk] = "${prev}${sep}${v}"
+          } else {
+            out[lk] = v
+          }
+        }
+      }
+    }
+    if b = self.base {
+      for k in b.keys() {
+        if v = b.get(k) {
+          out[k] = v
+        }
       }
     }
     if ov = self.overlay {

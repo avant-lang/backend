@@ -89,12 +89,29 @@ Query: `tier=gold & score[$gte]=90000 & $sort=score:-1 & $skip=5 & $limit=10` ov
 
 Peak RSS for the full two-database 10,000-row benchmark process: `27.7 MiB`.
 
-### Live HTTP Throughput (`wrk -t4 -c64 -d5s`, `loops: 4`)
+### Cross-Language HTTP CRUD Benchmark (`wrk -t4 -c64`, 4 Worker Threads)
 
-| Endpoint | Requests / sec | Avg Latency | Peak RSS (`VmHWM`) |
-| --- | --- | --- | --- |
-| `GET /messages/1` | `169,909 req/s` | `367 µs` | `76.3 MiB` (combined run) |
-| `POST /messages` (schema-validated + default) | `85,557 req/s` | `1.34 ms` | `76.3 MiB` (436k records in memory) |
+All five servers implement the same `/messages` JSON CRUD API with schema validation (`body` required, 1–500 UTF-8 characters; `author` defaulting to `"anon"`) and canonical integer IDs, measured back-to-back on Linux x86-64 (`0` non-2xx errors across all runs):
+
+#### In-Memory Mode
+
+| Language / Framework | CREATE (req/s) | READ (req/s) | UPDATE (req/s) | DELETE (req/s) | Peak RSS (`VmHWM`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Avant (`avant-alumna` v0.2.0)** | **`117,149`** | **`166,646`** | **`110,496`** | **`168,131`** | **`62.3 MiB`** |
+| C (`epoll` + `SO_REUSEPORT`) | `178,260` | `192,059` | `182,475` | `154,269` | `62.8 MiB` |
+| Rust (`axum` 0.8 + `tokio`) | `112,384` | `134,318` | `120,672` | `110,095` | `84.7 MiB` |
+| Go (`fiber` v2) | `102,796` | `135,468` | `106,378` | `124,195` | `101.4 MiB` |
+| Crystal (`kemal` 1.15) | `103,609` | `104,982` | `99,414` | `104,914` | `131.6 MiB` |
+
+#### SQLite Mode (WAL + `synchronous=NORMAL`)
+
+| Language / Framework | CREATE (req/s) | READ (req/s) | UPDATE (req/s) | DELETE (req/s) | Peak RSS (`VmHWM`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Avant (`avant-alumna` v0.2.0)** | **`24,938`** | **`105,144`** | **`39,243`** | **`42,006`** | **`12.7 MiB`** |
+| C (`epoll` + `libsqlite3`) | `21,555` | `70,033` | `47,415` | `22,699` | `6.8 MiB` |
+| Crystal (`kemal` + `libsqlite3`) | `16,980` | `46,381` | `27,158` | `21,576` | `27.3 MiB` |
+| Rust (`axum` + `rusqlite`) | `13,897` | `32,255` | `17,066` | `14,003` | `9.9 MiB` |
+| Go (`fiber` + `go-sqlite3`) | `10,630` | `31,043` | `11,933` | `12,876` | `19.6 MiB` |
 
 ## Design Divergences
 

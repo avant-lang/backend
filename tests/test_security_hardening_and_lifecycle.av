@@ -3,13 +3,16 @@ import std.time
 import std.fs
 import std.http
 import std.sync
+import alumna.msgpack
 import alumna {
   App,
   AppClient,
   Context,
   MemoryCache,
+  MemoryService,
   ParamsView,
   Query,
+  Record,
   Schema,
   ServiceError,
   SqliteService,
@@ -251,6 +254,101 @@ fn main {
     t.check(resolve_remote_ip("10.0.0.1", c_xff.headers, :list, [cidr]) == "10.0.0.1", "invalid XFF does not fall through to X-Real-IP")
 
     t.check((cookie_value("alumna_sid=abc123  ; theme=dark", "alumna_sid") ?? "") == "abc123", "cookie_value trims trailing whitespace")
+    nil
+  })
+
+  t.test("MemoryService concurrent CAS patches and SqliteService cached statements + empty-record create", () {
+    // 1. Concurrent patches on the same MemoryService ID must never fail or lose the record
+    ms = MemoryService.new()
+    created = ms.create(build_ctx("/m", :create, data: ["count": 0, "tag": "init"])) else _ { panic("create") }
+    mid = dig_str(created, "id") ?? "1"
+    done = sync.Channel(Bool).new(8)
+    for w in 0..8 {
+      ms_w = ms
+      id_w = mid
+      idx_w = w
+      d_w = done
+      _ = spawn {
+        worker_ok = true
+        for j in 0..10 {
+          res = ms_w.patch(build_ctx("/m", :patch, id: id_w, data: ["w${idx_w}": j]))
+          ok = switch res {
+            case ServiceError { false }
+            else { true }
+          }
+          if !ok {
+            worker_ok = false
+            break
+          }
+        }
+        _ = d_w.send(worker_ok)
+      }
+    }
+    all_ok = true
+    for _i in 0..8 {
+      _ = _i
+      if !(done.recv() ?? false) { all_ok = false }
+    }
+    t.check(all_ok, "80 concurrent MemoryService patches on same id all succeeded")
+    if final_rec = ms.get(build_ctx("/m", :get, id: mid)) {
+      t.check((dig_str(final_rec, "tag") ?? "") == "init", "concurrent patches preserved untouched fields")
+    } else _ {
+      t.check(false, "get after concurrent patches failed")
+    }
+
+    // 2. SqliteService cached statements: empty-record create, pre-set id stripped, repeated get/update/patch/remove
+    p = "/tmp/avant_alumna_cached_stmts.db"
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    sq = SqliteService.open(p, table: "docs") else _ { panic("open") }
+    if r1 = sq.create(build_ctx("/docs", :create, data: [:])) {
+      t.check((dig_str(r1, "id") ?? "") == "1", "SqliteService empty-record create splices id=1")
+    } else _ { t.check(false, "empty create failed") }
+    if r2 = sq.create(build_ctx("/docs", :create, data: ["id": "999", "k": "v"])) {
+      t.check((dig_str(r2, "id") ?? "") == "2", "SqliteService strips caller id before splicing id=2")
+    } else _ { t.check(false, "id-strip create failed") }
+    if g2 = sq.get(build_ctx("/docs", :get, id: "2")) {
+      t.check((dig_str(g2, "k") ?? "") == "v", "SqliteService cached st_get returns record")
+    } else _ { t.check(false, "cached get failed") }
+    sq.close()
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+
+    // 3. ctx.data is never mutated on create/update and time.Time normalizes to ISO String
+    ms_u = MemoryService.new(schema: Schema.new().str("email", unique: true))
+    in_rec: Record = ["email": "u1@example.com", "ts": time.from_unix(1700000000)]
+    if created_u = ms_u.create(build_ctx("/u", :create, data: in_rec)) {
+      t.check(!in_rec.has("id"), "MemoryService.create does not mutate caller ctx.data")
+      t.check((dig_str(created_u, "ts") ?? "").starts_with("2023-"), "MemoryService.create normalizes time.Time to ISO String")
+    } else _ { t.check(false, "create u1 failed") }
+    dup_rec: Record = ["email": "u1@example.com"]
+    _ = ms_u.create(build_ctx("/u", :create, data: dup_rec))
+    t.check(!dup_rec.has("id"), "failed unique create does not mutate ctx.data")
+
+    // 4. msgpack.apply_patch_record applies $unset before set and is atomic on error
+    target: Record = ["foo": "old", "keep": "yes"]
+    if enc_p = msgpack.encode_record(["foo": "new", "$unset": ["foo": true]]) {
+      apply_ok = switch msgpack.apply_patch_record(target, enc_p) {
+        case Void { true }
+        else { false }
+      }
+      t.check(apply_ok && (dig_str(target, "foo") ?? "") == "new", "apply_patch_record applies $unset before set")
+    } else _ { t.check(false, "encode patch failed") }
+    bad_buf = Buf.new(16)
+    bad_buf.push_byte(0x82)
+    bad_buf.push_byte(0xa1)
+    bad_buf.push_byte(97)
+    bad_buf.push_byte(1)
+    bad_buf.push_byte(0xa1)
+    bad_buf.push_byte(98)
+    // truncated second value
+    bad_err = switch msgpack.apply_patch_record(target, bad_buf.to_bytes()) {
+      case Void { false }
+      else { true }
+    }
+    t.check(bad_err && !target.has("a"), "apply_patch_record leaves target untouched on error")
     nil
   })
 

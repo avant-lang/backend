@@ -7,7 +7,7 @@ import alumna.error { ServiceError }
 import alumna.msgpack
 import alumna.query { Op, SortKey, TypedCondition }
 import alumna.schema { IndexDef, Method, Schema }
-import alumna.types { AnyData, Record, clone_record, dig, empty_record }
+import alumna.types { AnyData, Record, clone_record, dig, empty_record, normalize_any, normalize_record }
 import std.sync
 import std.time
 
@@ -540,9 +540,13 @@ struct DupCheckResult {
   pub err_msg: String = ""
 }
 
+struct MemEntry {
+  pub ver: Int
+  pub data: Bytes
+}
+
 class MemState {
-  pub next_id: Int = 1
-  pub store: Hash(String, Bytes) = Hash(String, Bytes).new()
+  pub store: Hash(String, MemEntry) = Hash(String, MemEntry).new()
 
   pub fn initialize {
   }
@@ -556,34 +560,32 @@ class MemState {
     } else e {
       return DupCheckResult { err_status: 400, err_msg: e.message() }
     }
-    for k in self.store.keys() {
+    for k, ent in self.store {
       if k == exclude_id {
         continue
       }
-      if bs = self.store.get(k) {
-        existing = if er = msgpack.decode_record(bs) {
-          er
-        } else _ {
-          return DupCheckResult { err_status: 500, err_msg: "failed to decode stored record" }
+      existing = if er = msgpack.decode_record(ent.data) {
+        er
+      } else _ {
+        return DupCheckResult { err_status: 500, err_msg: "failed to decode stored record" }
+      }
+      for spec in specs {
+        all_match = true
+        any_nil = false
+        for f in spec.fields {
+          cv = dig(candidate, f)
+          if is_nil_any(cv) {
+            any_nil = true
+            break
+          }
+          ev = dig(existing, f)
+          if is_nil_any(ev) || !any_eq(cv, ev) {
+            all_match = false
+            break
+          }
         }
-        for spec in specs {
-          all_match = true
-          any_nil = false
-          for f in spec.fields {
-            cv = dig(candidate, f)
-            if is_nil_any(cv) {
-              any_nil = true
-              break
-            }
-            ev = dig(existing, f)
-            if is_nil_any(ev) || !any_eq(cv, ev) {
-              all_match = false
-              break
-            }
-          }
-          if !any_nil && all_match {
-            return DupCheckResult { dup: spec.fields.join(",") }
-          }
+        if !any_nil && all_match {
+          return DupCheckResult { dup: spec.fields.join(",") }
         }
       }
     }
@@ -592,15 +594,15 @@ class MemState {
 
   pub fn pack_all: Bytes {
     buf = Buf.new(256)
-    for k in self.store.keys() {
-      if bs = self.store.get(k) {
-        n = bs.size
-        buf.push_byte((n >> 24) & 0xFF)
-        buf.push_byte((n >> 16) & 0xFF)
-        buf.push_byte((n >> 8) & 0xFF)
-        buf.push_byte(n & 0xFF)
-        buf.push_bytes(bs)
-      }
+    for _k, ent in self.store {
+      _ = _k
+      bs = ent.data
+      n = bs.size
+      buf.push_byte((n >> 24) & 0xFF)
+      buf.push_byte((n >> 16) & 0xFF)
+      buf.push_byte((n >> 8) & 0xFF)
+      buf.push_byte(n & 0xFF)
+      buf.push_bytes(bs)
     }
     buf.to_bytes()
   }
@@ -641,11 +643,13 @@ fn mem_err(r: MemOpResult): ServiceError {
 pub const class MemoryService {
   pub schema: Schema?
   unique_specs: Array(UniqueSpec)
+  next_id: sync.AtomicInt
   state: sync.Mutex(MemState)
 
   pub fn initialize(schema: Schema? = nil) {
     self.schema = schema
     self.unique_specs = collect_unique_specs(schema)
+    self.next_id = sync.AtomicInt.new(1)
     self.state = sync.Mutex(MemState).new(MemState.new())
   }
 
@@ -682,7 +686,12 @@ pub const class MemoryService {
 
   pub fn get(ctx: Context): Record? | ServiceError {
     if id = ctx.id {
-      bs_opt = self.state.with (st): Bytes? { st.store.get(id) }
+      bs_opt = self.state.with (st): Bytes? {
+        if ent = st.store.get(id) {
+          return ent.data
+        }
+        nil
+      }
       if bs = bs_opt {
         if rec = msgpack.decode_record(bs) {
           return rec
@@ -696,130 +705,146 @@ pub const class MemoryService {
   }
 
   pub fn create(ctx: Context): Record | ServiceError {
-    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+    id_num = self.next_id.fetch_add(1)
+    id = "${id_num}"
+    out = normalize_record(ctx.data, override_id: id)
+    enc = if b = msgpack.encode_record(out) { b } else e {
       return ServiceError.bad_request(e.message())
     }
-    res = self.state.with (st): MemOpResult {
-      cand = if r = msgpack.decode_record(raw_in) {
-        r
-      } else e {
-        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+    if self.unique_specs.size == 0 {
+      self.state.with (st) {
+        st.store[id] = MemEntry { ver: 1, data: enc }
       }
-      dchk = st.check_uniques(self.unique_specs, raw_in, "")
+      return out
+    }
+    res = self.state.with (st): MemOpResult {
+      dchk = st.check_uniques(self.unique_specs, enc, "")
       if dchk.err_status != 0 {
         return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
       }
       if dup = dchk.dup {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
-      id = "${st.next_id}"
-      cand["id"] = id
-      enc = if b = msgpack.encode_record(cand) { b } else e {
-        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
-      }
-      st.next_id += 1
-      st.store[id] = enc
-      MemOpResult { ok: true, data: enc }
+      st.store[id] = MemEntry { ver: 1, data: enc }
+      MemOpResult { ok: true, data: "".bytes }
     }
     if !res.ok {
       return mem_err(res)
     }
-    if rec = msgpack.decode_record(res.data) {
-      return rec
-    } else _ {
-      return ServiceError.internal("failed to decode created record")
-    }
+    out
   }
 
   pub fn update(ctx: Context): Record | ServiceError {
     id = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    raw_in = if b = msgpack.encode_record(ctx.data) { b } else e {
+    out = normalize_record(ctx.data, override_id: id)
+    enc = if b = msgpack.encode_record(out) { b } else e {
       return ServiceError.bad_request(e.message())
     }
+    if self.unique_specs.size == 0 {
+      found = self.state.with (st): Bool {
+        if cur = st.store.get(id) {
+          st.store[id] = MemEntry { ver: cur.ver + 1, data: enc }
+          return true
+        }
+        false
+      }
+      if !found {
+        return ServiceError.not_found()
+      }
+      return out
+    }
     res = self.state.with (st): MemOpResult {
-      if !st.store.has(id) {
-        return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
-      }
-      cand = if r = msgpack.decode_record(raw_in) {
-        r
-      } else e {
-        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
-      }
-      dchk = st.check_uniques(self.unique_specs, raw_in, id)
+      cur = st.store.get(id) ?? return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
+      dchk = st.check_uniques(self.unique_specs, enc, id)
       if dchk.err_status != 0 {
         return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
       }
       if dup = dchk.dup {
         return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
       }
-      cand["id"] = id
-      enc = if b = msgpack.encode_record(cand) { b } else e {
-        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
-      }
-      st.store[id] = enc
-      MemOpResult { ok: true, data: enc }
+      st.store[id] = MemEntry { ver: cur.ver + 1, data: enc }
+      MemOpResult { ok: true, data: "".bytes }
     }
     if !res.ok {
       return mem_err(res)
     }
-    if rec = msgpack.decode_record(res.data) {
-      return rec
-    } else _ {
-      return ServiceError.internal("failed to decode updated record")
-    }
+    out
   }
 
   pub fn patch(ctx: Context): Record | ServiceError {
     id = ctx.id ?? return ServiceError.bad_request("missing resource id")
-    raw_delta = if b = msgpack.encode_record(ctx.data) { b } else e {
-      return ServiceError.bad_request(e.message())
-    }
-    res = self.state.with (st): MemOpResult {
-      if existing_bs = st.store.get(id) {
-        merged = if r = msgpack.decode_record(existing_bs) {
-          r
-        } else _ {
-          return MemOpResult { ok: false, data: "".bytes, err_status: 500, err_msg: "failed to decode stored record" }
+    // Optimistic versioned CAS fast path when no unique constraints exist:
+    // decode, merge, and encode completely outside the lock.
+    if self.unique_specs.size == 0 {
+      snap = self.state.with (st): MemEntry? { st.store.get(id) }
+      if ent = snap {
+        merged = if r = msgpack.decode_record(ent.data) { r } else _ {
+          return ServiceError.internal("failed to decode stored record")
         }
-        delta = if r = msgpack.decode_record(raw_delta) {
-          r
-        } else e {
-          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
-        }
-        if unset_v = delta.get("$unset") {
+        if unset_v = ctx.data.get("$unset") {
           switch unset_v {
             case uh: Hash(String, AnyData) {
-              for uk in uh.keys() {
-                if uk != "id" {
-                  merged.delete(uk)
-                }
+              for uk, _uv in uh {
+                _ = _uv
+                if uk != "id" { merged.delete(uk) }
               }
             }
             else { }
           }
         }
-        for k in delta.keys() {
-          if k == "id" || k == "$unset" {
-            continue
+        for k, v in ctx.data {
+          if k == "id" || k == "$unset" { continue }
+          merged[k] = normalize_any(v)
+        }
+        merged["id"] = id
+        enc = if b = msgpack.encode_record(merged) { b } else e {
+          return ServiceError.bad_request(e.message())
+        }
+        // 1 = committed, 0 = missing (deleted), -1 = version conflict (fallback to locked path)
+        cas = self.state.with (st): Int {
+          if cur = st.store.get(id) {
+            if cur.ver == ent.ver {
+              st.store[id] = MemEntry { ver: cur.ver + 1, data: enc }
+              return 1
+            }
+            return -1
           }
-          if v = delta.get(k) {
-            merged[k] = v
-          } else {
-            merged[k] = nil
-          }
+          0
+        }
+        if cas == 1 { return merged }
+        if cas == 0 { return ServiceError.not_found() }
+      } else {
+        return ServiceError.not_found()
+      }
+    }
+
+    raw_delta = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
+    res = self.state.with (st): MemOpResult {
+      if ent = st.store.get(id) {
+        merged = if r = msgpack.decode_record(ent.data) {
+          r
+        } else _ {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 500, err_msg: "failed to decode stored record" }
+        }
+        msgpack.apply_patch_record(merged, raw_delta) else e {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
         }
         merged["id"] = id
         enc = if b = msgpack.encode_record(merged) { b } else e {
           return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
         }
-        dchk = st.check_uniques(self.unique_specs, enc, id)
-        if dchk.err_status != 0 {
-          return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+        if self.unique_specs.size > 0 {
+          dchk = st.check_uniques(self.unique_specs, enc, id)
+          if dchk.err_status != 0 {
+            return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+          }
+          if dup = dchk.dup {
+            return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+          }
         }
-        if dup = dchk.dup {
-          return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
-        }
-        st.store[id] = enc
+        st.store[id] = MemEntry { ver: ent.ver + 1, data: enc }
         return MemOpResult { ok: true, data: enc }
       }
       MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }

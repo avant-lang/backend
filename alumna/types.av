@@ -154,3 +154,34 @@ pub fn clone_record(r: Record): Record {
   }
   out
 }
+
+pub fn normalize_any(v: AnyData): AnyData {
+  switch v {
+    case t: time.Time { t.iso() }
+    case arr: Array(AnyData) {
+      out: Array(AnyData) = []
+      for item in arr {
+        out.push(normalize_any(item))
+      }
+      out
+    }
+    case h: Hash(String, AnyData) {
+      normalize_record(h)
+    }
+    else { v }
+  }
+}
+
+pub fn normalize_record(r: Record, override_id: String? = nil, strip_id: Bool = false): Record {
+  out = empty_record()
+  for k, v in r {
+    if k == "id" && (strip_id || override_id.is_some()) {
+      continue
+    }
+    out[k] = normalize_any(v)
+  }
+  if id = override_id {
+    out["id"] = id
+  }
+  out
+}
