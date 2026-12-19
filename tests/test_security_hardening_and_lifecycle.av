@@ -352,5 +352,137 @@ fn main {
     nil
   })
 
+  t.test("app.static_dir serves files, .gz sidecars, invalidates on mtime change, and enforces RFC/security guards", () {
+    sdir = "/tmp/avant_alumna_static_test"
+    _ = fs.remove_dir_all(sdir)
+    _ = fs.make_dir(sdir)
+    _ = fs.write("${sdir}/app.js", "console.log(1)")
+    _ = fs.write_bytes("${sdir}/app.js.gz", "gz-bytes".bytes)
+    _ = fs.write_bytes("${sdir}/orphan.js.gz", "orphan-gz".bytes)
+    _ = fs.write("${sdir}/PHOTO.JPG", "jpg-data")
+    _ = fs.write("${sdir}/big.txt", "0123456789abcdef0123456789abcdef")
+
+    app = App.new()
+      .static_dir("/static/", sdir, max_file_bytes: 16)
+      .static_dir("/", sdir)
+      .action("/health", on: :find) (ctx: Context): Record | ServiceError {
+        _ = ctx
+        ["ok": true]
+      }
+    client = AppClient.from_app(app) else _ { panic("compile") }
+
+    r1 = client.get("/static/app.js")
+    t.check(r1.status() == 200 && r1.body_text() == "console.log(1)", "static_dir serves plain file")
+    t.check((r1.header("Content-Type") ?? "") == "application/javascript", "static_dir sets MIME type")
+    t.check((r1.header("Vary") ?? "") == "Accept-Encoding", "static_dir sets Vary: Accept-Encoding on uncompressed when precompressed enabled")
+
+    // Case-insensitive MIME detection
+    r_jpg = client.get("/static/PHOTO.JPG")
+    t.check(r_jpg.status() == 200 && (r_jpg.header("Content-Type") ?? "") == "image/jpeg", "mime_type_for is case-insensitive")
+
+    // Accept-Encoding negotiation: gzip, x-gzip, GZIP, q=0 rejection, notgzip rejection
+    r_gz = client.get("/static/app.js", headers: [http.Header { name: "Accept-Encoding", value: "br, GZIP" }])
+    t.check(r_gz.status() == 200 && (r_gz.header("Content-Encoding") ?? "") == "gzip" && r_gz.body_text() == "gz-bytes", "static_dir serves .gz sidecar for GZIP")
+    r_xgz = client.get("/static/app.js", headers: [http.Header { name: "Accept-Encoding", value: "x-gzip" }])
+    t.check(r_xgz.status() == 200 && (r_xgz.header("Content-Encoding") ?? "") == "gzip", "static_dir accepts x-gzip")
+    r_q0 = client.get("/static/app.js", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0" }])
+    t.check(r_q0.status() == 200 && (r_q0.header("Content-Encoding") ?? "") == "" && r_q0.body_text() == "console.log(1)", "static_dir honors gzip;q=0")
+    r_notgz = client.get("/static/app.js", headers: [http.Header { name: "Accept-Encoding", value: "notgzip" }])
+    t.check(r_notgz.status() == 200 && (r_notgz.header("Content-Encoding") ?? "") == "", "static_dir rejects notgzip substring")
+
+    // Orphaned .gz sidecar without plain file is never served
+    r_orph = client.get("/static/orphan.js", headers: [http.Header { name: "Accept-Encoding", value: "gzip" }])
+    t.check(r_orph.status() == 404, "static_dir does not serve orphaned .gz without plain file")
+
+    // File larger than max_file_bytes is served uncached (200, not 404)
+    r_big = client.get("/static/big.txt")
+    t.check(r_big.status() == 200 && r_big.body_text() == "0123456789abcdef0123456789abcdef", "static_dir serves files larger than max_file_bytes uncached")
+
+    // HEAD preserves body length for accurate Content-Length (std.http suppresses wire body on HEAD)
+    r_head = client.request("HEAD", "/static/app.js")
+    t.check(r_head.status() == 200 && r_head.raw.body.size == 14, "static_dir HEAD preserves accurate body size for Content-Length")
+
+    // Disk staleness check: updating plain file invalidates cache AND skips stale older .gz sidecar
+    time.sleep(time.millis(15))
+    _ = fs.write("${sdir}/app.js", "console.log(2)")
+    r2 = client.get("/static/app.js")
+    t.check(r2.status() == 200 && r2.body_text() == "console.log(2)", "static_dir reflects updated file on disk")
+    r2_gz = client.get("/static/app.js", headers: [http.Header { name: "Accept-Encoding", value: "gzip" }])
+    t.check(r2_gz.status() == 200 && (r2_gz.header("Content-Encoding") ?? "") == "" && r2_gz.body_text() == "console.log(2)", "static_dir skips stale .gz older than plain file")
+
+    // Traversal, dot-segments, and double-slash rejection
+    t.check(client.get("/static/../etc/passwd").status() == 403, "static_dir blocks .. traversal with 403")
+    t.check(client.get("/static/./app.js").status() == 403, "static_dir blocks . segment with 403")
+    t.check(client.get("/static/sub//app.js").status() == 403, "static_dir blocks // empty segment with 403")
+
+    // Missing file, trailing slash, and root-mounted fallthrough to API routes
+    t.check(client.get("/static/missing.js").status() == 404, "static_dir returns 404 for missing file")
+    t.check(client.get("/static/").status() == 404, "static_dir returns 404 (not 403) for empty trailing slash")
+    r_api = client.get("/health")
+    t.check(r_api.status() == 200, "static_dir mounted at / falls through to API routes")
+
+    _ = fs.remove_dir_all(sdir)
+    nil
+  })
+
+  t.test("SqliteService.open(\"\") private temp DB works without reader pool mismatch", () {
+    sq = SqliteService.open("", table: "tmp_items", read_conns: 4) else _ { panic("open empty") }
+    c_res = sq.create(build_ctx("/tmp_items", :create, data: ["name": "ephemeral"]))
+    created_id = switch c_res {
+      case r: Record { dig_str(r, "id") ?? "" }
+      else { "" }
+    }
+    t.check(created_id == "1", "SqliteService.open(\"\") creates record")
+    got_ok = switch sq.get(build_ctx("/tmp_items", :get, id: created_id)) {
+      case r: Record { (dig_str(r, "name") ?? "") == "ephemeral" }
+      else { false }
+    }
+    t.check(got_ok, "SqliteService.open(\"\") get succeeds without reader pool mismatch")
+    sq.close()
+    nil
+  })
+
+  t.test("SqliteService concurrent WAL readers handle parallel get/find safely", () {
+    p = "/tmp/avant_alumna_wal_readers.db"
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    sq = SqliteService.open(p, table: "items", read_conns: 4) else _ { panic("open") }
+    for i in 0..20 {
+      _ = sq.create(build_ctx("/items", :create, data: ["name": "item-${i}"]))
+    }
+    done = sync.Channel(Bool).new(8)
+    for w in 0..8 {
+      sq_w = sq
+      d_w = done
+      _ = spawn {
+        ok = true
+        for j in 1..21 {
+          res = sq_w.get(build_ctx("/items", :get, id: "${j}"))
+          got = switch res {
+            case Record { true }
+            else { false }
+          }
+          if !got {
+            ok = false
+            break
+          }
+        }
+        _ = d_w.send(ok)
+      }
+    }
+    all_ok = true
+    for _i in 0..8 {
+      _ = _i
+      if !(done.recv() ?? false) { all_ok = false }
+    }
+    t.check(all_ok, "8 concurrent WAL reader tasks read 160 records cleanly")
+    sq.close()
+    _ = fs.delete(p)
+    _ = fs.delete("${p}-wal")
+    _ = fs.delete("${p}-shm")
+    nil
+  })
+
   t.finish()
 }

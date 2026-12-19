@@ -8,11 +8,12 @@ import alumna.context { CallHandler, Context, HeadersView, ParamsView, Provider,
 import alumna.engine { CompiledPipelines, Rule, RuleSet, ScopeSpec, compile_pipelines, run_before, run_errors, run_phase }
 import alumna.error { BuildError, ServiceError }
 import alumna.json_codec
-import alumna.router { SerializerKind, decode_body, headers_view_from_http, http_verb_for, normalize_path, params_view_from_http, parse_ws_method, resolve_http_method, resolve_route_path, serializer_from_header, write_error_response, write_response }
+import alumna.router { ResolvedRoute, SerializerKind, decode_body, headers_view_from_http, http_verb_for, normalize_path, params_view_from_http, parse_ws_method, resolve_http_method, resolve_route_path, serializer_from_header, write_error_response, write_response }
 import alumna.rules
 import alumna.schema { Method, Schema }
 import alumna.service { Service }
 import alumna.sqlite { SqliteService }
+import alumna.static { StaticMount }
 import alumna.trust { IpCidr, TrustMode, parse_cidr, resolve_remote_ip }
 import alumna.types { AnyData, Record, dig_str, empty_record }
 import std.http
@@ -205,6 +206,7 @@ pub const class CompiledApp {
   pub trusted_cidrs: Array(IpCidr)
   pub jobs: Array(PeriodicJob)
   pub stop_hooks: Array(fn())
+  pub static_mounts: Array(StaticMount)
   ws_sessions: sync.Mutex(WsSessionMap)
   closed: sync.AtomicBool
 
@@ -219,6 +221,7 @@ pub const class CompiledApp {
     self.trusted_cidrs,
     self.jobs,
     self.stop_hooks,
+    self.static_mounts,
     self.ws_sessions,
     self.closed
   ) {
@@ -329,12 +332,40 @@ pub const class CompiledApp {
     }
   }
 
+  fn resolve_service(raw_path: String): ResolvedRoute? {
+    p = normalize_path(raw_path)
+    if self.services.has(p) {
+      return ResolvedRoute { service_path: p, resource_id: nil }
+    }
+    last_slash = -1
+    for i in 1..p.size {
+      if p[i] == 47 {
+        last_slash = i
+      }
+    }
+    if last_slash > 0 && last_slash + 1 < p.size {
+      base = p[..last_slash]
+      if self.services.has(base) {
+        return ResolvedRoute { service_path: base, resource_id: p[(last_slash + 1)..] }
+      }
+    } else if last_slash == -1 && p.size > 1 && self.services.has("/") {
+      return ResolvedRoute { service_path: "/", resource_id: p[1..] }
+    }
+    nil
+  }
+
   pub fn handle_http(req: http.Request, provider: Provider = :rest): http.Response {
+    if self.static_mounts.size > 0 {
+      for sm in self.static_mounts {
+        if resp = sm.handle(req) {
+          return resp
+        }
+      }
+    }
     in_kind = serializer_from_header(req.header("Content-Type")) ?? self.default_serializer
     out_kind = serializer_from_header(req.header("Accept")) ?? in_kind
 
-    app = self
-    rr = resolve_route_path(req.path, (p: String): Bool { app.services.has(p) })
+    rr = self.resolve_service(req.path)
     if r = rr {
       svc = self.services.get(r.service_path) ?? return write_error_response(ServiceError.not_found(), out_kind)
       has_id = if _ = r.resource_id { true } else { false }
@@ -677,6 +708,7 @@ pub class App {
   conns_val: Connections? = nil
   jobs_val: Array(PeriodicJob) = []
   stop_hooks_val: Array(fn()) = []
+  static_mounts_val: Array(StaticMount) = []
   errors: Array(String) = []
 
   pub fn initialize {
@@ -928,6 +960,22 @@ pub class App {
     self
   }
 
+  pub fn static_dir(
+    prefix: String,
+    dir: String,
+    precompressed: Bool = true,
+    max_entries: Int = 256,
+    max_file_bytes: Int = 4194304
+  ): App {
+    norm = normalize_path(prefix)
+    if dir.size == 0 {
+      self.errors.push("static_dir('${norm}'): directory path must not be empty")
+      return self
+    }
+    self.static_mounts_val.push(StaticMount.new(norm, dir, precompressed: precompressed, max_entries: max_entries, max_file_bytes: max_file_bytes))
+    self
+  }
+
   pub fn on_stop(hook: fn()): App {
     self.stop_hooks_val.push(hook)
     self
@@ -948,6 +996,8 @@ pub class App {
     for h in self.stop_hooks_val { stops_copy.push(h) }
     cidrs_copy: Array(IpCidr) = []
     for c in self.trusted_cidrs_val { cidrs_copy.push(c) }
+    statics_copy: Array(StaticMount) = []
+    for sm in self.static_mounts_val { statics_copy.push(sm) }
     conns = self.conns_val ?? Connections.memory()
     CompiledApp.new(
       map,
@@ -960,6 +1010,7 @@ pub class App {
       cidrs_copy,
       jobs_copy,
       stops_copy,
+      statics_copy,
       sync.Mutex(WsSessionMap).new(WsSessionMap.new()),
       sync.AtomicBool.new(false)
     )

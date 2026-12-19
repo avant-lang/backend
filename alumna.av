@@ -16,6 +16,7 @@ pub import alumna.rules { MemoryRateLimitStore, MemorySessionStore, RateHit, Rat
 pub import alumna.schema { FieldDescriptor, FieldError, FieldType, IndexDef, Method, Schema, matches_type }
 pub import alumna.service { MemoryService, Service }
 pub import alumna.sqlite { SqliteService }
+pub import alumna.static { StaticMount, mime_type_for }
 pub import alumna.testing { AppClient, AppResponse, RuleRunResult, SocketClient, build_ctx, run_adapter_suite, run_rule }
 pub import alumna.trust { IpAddr, IpCidr, TrustMode, parse_cidr, parse_ip, resolve_remote_ip }
 pub import alumna.types { AnyData, Record, clone_any, clone_record, dig, dig_array, dig_bool, dig_bytes, dig_float, dig_int, dig_record, dig_str, dig_time, empty_record }

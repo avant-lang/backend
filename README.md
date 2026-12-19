@@ -48,7 +48,8 @@ The public surface is re-exported through [alumna.av](alumna.av), backed by focu
 - `alumna/context.av` — `Context` (with `pub get` read-only request metadata and typed `session_id`/`req_t0`/`cache_hit`/`cache_fgen` fields), `Method`, `Phase`, `Scope`, `Provider`, `Result` ADT, `HeadersView`, `ParamsView`, `HttpOverrides`, and `Cookie`.
 - `alumna/query.av` — Query parameter parser (`$limit`, `$skip`, `$sort`, `$select`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`), `max_limit` fallback, and order-invariant cache fingerprints.
 - `alumna/engine.av` — Deterministic `before` -> service -> `after` -> `error` rule execution engine and inter-service `ctx.call(...)`.
-- `alumna/service.av` & `alumna/sqlite.av` — `Service` abstraction (with single-method overrides `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, `with_remove`), thread-safe `MemoryService`, and persistent `SqliteService` with WAL mode, SQLite expression indexes, indexed SQL uniqueness checks, and SQL `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET` pushdown.
+- `alumna/service.av` & `alumna/sqlite.av` — `Service` abstraction (with single-method overrides `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, `with_remove`), thread-safe `MemoryService`, and persistent `SqliteService` with WAL mode, a concurrent read-only WAL connection pool (`read_conns:`), SQLite expression indexes, indexed SQL uniqueness checks, and SQL `WHERE`/`ORDER BY`/`LIMIT`/`OFFSET` pushdown.
+- `alumna/static.av` — `StaticMount` and `app.static_dir(...)` for mtime-validated cached static file serving with case-insensitive MIME detection, path-traversal protection, `HEAD` support, and `.gz` sidecar negotiation (follows symlinks placed inside `root_dir`, matching POSIX `std.fs`).
 - `alumna/rules.av` — Built-in rules: `validate`, `timestamp`, `cors`, `logger`, `rate_limit`, `cache`, `jwt_rule` (`jwt_encode`/`jwt_verify`), and `Session` (`start`/`rotate`/`stop`).
 - `alumna/cache.av`, `alumna/connections.av`, `alumna/mail.av`, `alumna/trust.av` — `Cache` (`MemoryCache`), `Connections` (WebSocket room pub/sub), `Mailer` (`MemoryMailer` + `Mail` with CRLF injection guards), and CIDR-aware `X-Forwarded-For` / `Forwarded` proxy trust resolution.
 - `alumna/router.av` & `alumna/app.av` — Segment-aware router (supporting root-mounted `/:id` and non-CRUD actions), fluent `App` builder, `CompiledApp` (`const class` shared safely across worker threads), and `App.listen(...)` lifecycle (TCP + optional `0600` Unix domain socket `:local` provider, `SIGINT`/`SIGTERM` graceful drain, periodic `app.every(...)` jobs, and LIFO `on_stop` hooks).
@@ -112,6 +113,18 @@ All five servers implement the same `/messages` JSON CRUD API with schema valida
 | Crystal (`kemal` + `libsqlite3`) | `16,980` | `46,381` | `27,158` | `21,576` | `27.3 MiB` |
 | Rust (`axum` + `rusqlite`) | `13,897` | `32,255` | `17,066` | `14,003` | `9.9 MiB` |
 | Go (`fiber` + `go-sqlite3`) | `10,630` | `31,043` | `11,933` | `12,876` | `19.6 MiB` |
+
+### 8-Core High-Concurrency Benchmark (`wrk -t8 -c512`, 8 Worker Threads)
+
+Measured with server pinned to 8 cores (`taskset -c 0-7`) and load generator pinned to 8 separate cores (`taskset -c 8-15`), `0` errors:
+
+| Workload | `avant-alumna` (req/s) | Notes |
+| --- | ---: | --- |
+| Static file (`app.static_dir`, `.gz` sidecar) | `157,327` | mtime-validated cache, `Vary: Accept-Encoding` |
+| `MemoryService` `GET /:id` | `354,811` | full router + rule pipeline + JSON serialization |
+| `MemoryService` `POST /` | `138,961` | schema validation + timestamp + ID generation |
+| `MemoryService` `PATCH /:id` | `100,735` | partial update + schema validation |
+| `SqliteService` `GET /:id` (4 WAL readers) | `167,818` | concurrent `PRAGMA query_only=ON` reader pool |
 
 ## Design Divergences
 

@@ -132,18 +132,24 @@ pub fn write_response(ctx: Context, out_kind: SerializerKind): http.Response {
     st = ctx.http.status ?? default_status_for(ctx.method)
     if st == 204 || st == 304 {
       http.Response.empty(st)
+    } else if out_kind == :json {
+      str_res: String | json_codec.CodecError = switch ctx.result {
+        case one (r) { json_codec.encode_record(r) }
+        case many (rs) { json_codec.encode_records(rs) }
+        case none { "{\"success\":true}" }
+      }
+      if js = str_res {
+        http.Response.json(js, st)
+      } else _ {
+        write_error_response(ServiceError.internal("Failed to encode response"), out_kind)
+      }
     } else {
       bs_res: Bytes | json_codec.CodecError = switch ctx.result {
         case one (r) { encode_record_for(out_kind, r) }
         case many (rs) { encode_records_for(out_kind, rs) }
         case none {
-          switch out_kind {
-            case json { "{\"success\":true}".bytes }
-            case msgpack {
-              ok_rec: Record = ["success": true]
-              msgpack.encode_record(ok_rec)
-            }
-          }
+          ok_rec: Record = ["success": true]
+          msgpack.encode_record(ok_rec)
         }
       }
       if bs = bs_res {

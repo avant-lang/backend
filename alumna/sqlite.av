@@ -336,6 +336,8 @@ class SqliteState {
     nil
   }
 
+  // Kept inline on each Mutex-guarded state class (cannot pass `conn` to a free
+  // helper without violating sync.Mutex isolation).
   pub fn run_find(query_sql: String, bind_json: String): SqlResult {
     conn = self.ensure_db() else e {
       return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
@@ -407,17 +409,114 @@ class SqliteState {
   }
 }
 
+class SqliteReaderState {
+  pub db_path: String
+  pub table: String
+  pub db: sqlite.Db? = nil
+  pub st_get: sqlite.Stmt? = nil
+  pub closed: Bool = false
+
+  pub fn initialize(self.db_path, self.table) {
+  }
+
+  pub fn ensure_db: sqlite.Db | ServiceError {
+    if self.closed {
+      return ServiceError.internal("Database is closed")
+    }
+    if d = self.db {
+      return d
+    }
+    d = sqlite.open(self.db_path) else _ {
+      return ServiceError.internal("Failed to open SQLite database")
+    }
+    d.busy_timeout(5000) else _ {
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    d.exec("PRAGMA query_only=ON;") else _ {
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    s_get = d.prepare("SELECT doc FROM ${self.table} WHERE id = ?") else _ {
+      _ = d.close()
+      return ServiceError.internal("Internal database error")
+    }
+    self.st_get = s_get
+    self.db = d
+    d
+  }
+
+  // Kept inline on each Mutex-guarded state class (cannot pass `conn` to a free
+  // helper without violating sync.Mutex isolation).
+  pub fn run_find(query_sql: String, bind_json: String): SqlResult {
+    conn = self.ensure_db() else e {
+      return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+    }
+    stmt = conn.prepare(query_sql) else _ {
+      return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+    }
+    defer { _ = stmt.close() }
+    switch json_codec.decode_any(bind_json) {
+      case b_arr: Array(AnyData) {
+        for bi, bv in b_arr {
+          idx = bi + 1
+          switch bv {
+            case nil { stmt.bind_null(idx) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case b: Bool { stmt.bind_int(idx, if b { 1 } else { 0 }) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case n: Int { stmt.bind_int(idx, n) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case f: Float64 { stmt.bind_float(idx, f) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case s: String { stmt.bind_text(idx, s) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case t: time.Time { stmt.bind_text(idx, t.iso()) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            case bs: Bytes { stmt.bind_blob(idx, bs) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+            else { stmt.bind_null(idx) else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } } }
+          }
+        }
+      }
+      else { }
+    }
+    buf = Buf.new(256)
+    buf.push_byte(91)
+    first = true
+    while true {
+      has_row = stmt.step() else _ { return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" } }
+      if !has_row { break }
+      if !first { buf.push_byte(44) }
+      first = false
+      buf.push_str(stmt.col_text(1))
+    }
+    buf.push_byte(93)
+    SqlResult { ok: true, json: buf.to_s() }
+  }
+
+  pub fn close_now {
+    if !self.closed {
+      self.closed = true
+      if s = self.st_get {
+        _ = s.close()
+        self.st_get = nil
+      }
+      if d = self.db {
+        _ = d.close()
+        self.db = nil
+      }
+    }
+  }
+}
+
 pub const class SqliteService {
   pub db_path: String
   pub table: String
   pub schema: Schema?
   unique_specs: Array(UniqueSpec)
   state: sync.Mutex(SqliteState)
+  readers: Array(sync.Mutex(SqliteReaderState))
+  rr: sync.AtomicInt
 
   pub fn self.open(
     db_path: String,
     table: String = "records",
-    schema: Schema? = nil
+    schema: Schema? = nil,
+    read_conns: Int = 4
   ): SqliteService | ServiceError {
     if !valid_ident(table) {
       return ServiceError.bad_request("invalid sqlite table name '${table}'")
@@ -434,13 +533,27 @@ pub const class SqliteService {
     if !init_res.ok {
       return sql_err(init_res)
     }
-    SqliteService.new(db_path, table, schema, specs, mu)
+    rlist: Array(sync.Mutex(SqliteReaderState)) = []
+    // Only pool separate WAL readers for named file-backed databases (not :memory: or "" private temp DBs).
+    if db_path.size > 0 && db_path != ":memory:" && !db_path.starts_with("file::memory:") && read_conns > 0 {
+      n = if read_conns > 16 { 16 } else { read_conns }
+      for _i in 0..n {
+        _ = _i
+        rlist.push(sync.Mutex(SqliteReaderState).new(SqliteReaderState.new(db_path, table)))
+      }
+    }
+    SqliteService.new(db_path, table, schema, specs, mu, rlist, sync.AtomicInt.new(0))
   }
 
-  fn initialize(self.db_path, self.table, self.schema, self.unique_specs, self.state) {
+  fn initialize(self.db_path, self.table, self.schema, self.unique_specs, self.state, self.readers, self.rr) {
   }
 
   pub fn close {
+    for r in self.readers {
+      r.with (rst) {
+        rst.close_now()
+      }
+    }
     self.state.with (st) {
       st.close_now()
     }
@@ -592,8 +705,15 @@ pub const class SqliteService {
     bind_json = json_codec.encode_any(bind_vals) else e {
       return ServiceError.bad_request(e.message())
     }
-    raw_res = self.state.with (st): SqlResult {
-      st.run_find(query_sql, bind_json)
+    raw_res = if self.readers.size > 0 {
+      idx = (self.rr.fetch_add(1) & 0x7FFFFFFF) % self.readers.size
+      self.readers[idx].with (rst): SqlResult {
+        rst.run_find(query_sql, bind_json)
+      }
+    } else {
+      self.state.with (st): SqlResult {
+        st.run_find(query_sql, bind_json)
+      }
     }
     if !raw_res.ok { return sql_err(raw_res) }
     decoded_rows = json_codec.decode_records(raw_res.json) else _ {
@@ -633,22 +753,43 @@ pub const class SqliteService {
   pub fn get(ctx: Context): Record? | ServiceError {
     id_str = ctx.id ?? return ServiceError.bad_request("missing resource id")
     row_id = parse_canonical_row_id(id_str) ?? return nil
-    res = self.state.with (st): SqlResult {
-      _ = st.ensure_db() else e {
-        return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+    res = if self.readers.size > 0 {
+      idx = (self.rr.fetch_add(1) & 0x7FFFFFFF) % self.readers.size
+      self.readers[idx].with (rst): SqlResult {
+        _ = rst.ensure_db() else e {
+          return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+        }
+        stmt = rst.st_get ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        defer { _ = stmt.reset() }
+        stmt.bind_int(1, row_id) else _ {
+          return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        }
+        has_row = stmt.step() else _ {
+          return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        }
+        if has_row {
+          return SqlResult { ok: true, json: stmt.col_text(0) }
+        }
+        SqlResult { ok: true, json: "" }
       }
-      stmt = st.st_get ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      defer { _ = stmt.reset() }
-      stmt.bind_int(1, row_id) else _ {
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+    } else {
+      self.state.with (st): SqlResult {
+        _ = st.ensure_db() else e {
+          return SqlResult { ok: false, err_status: e.status, err_msg: e.msg }
+        }
+        stmt = st.st_get ?? return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        defer { _ = stmt.reset() }
+        stmt.bind_int(1, row_id) else _ {
+          return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        }
+        has_row = stmt.step() else _ {
+          return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
+        }
+        if has_row {
+          return SqlResult { ok: true, json: stmt.col_text(0) }
+        }
+        SqlResult { ok: true, json: "" }
       }
-      has_row = stmt.step() else _ {
-        return SqlResult { ok: false, err_status: 500, err_msg: "Internal database error" }
-      }
-      if has_row {
-        return SqlResult { ok: true, json: stmt.col_text(0) }
-      }
-      SqlResult { ok: true, json: "" }
     }
     if !res.ok { return sql_err(res) }
     if res.json.size == 0 { return nil }

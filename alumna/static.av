@@ -1,0 +1,265 @@
+// Static file server with nanosecond mtime-validated caching, MIME detection,
+// path-traversal protection, and pre-compressed `.gz` sidecar negotiation.
+// Note: like `std.fs`, file lookups use POSIX `stat`/`fopen` and follow
+// symlinks placed inside `root_dir`.
+
+import std.fs
+import std.http
+import std.sync
+
+struct StaticEntry {
+  pub mtime: Int
+  pub data: Bytes
+}
+
+class StaticCacheState {
+  pub entries: Hash(String, StaticEntry) = Hash(String, StaticEntry).new()
+  pub max_entries: Int
+
+  pub fn initialize(self.max_entries) {
+  }
+}
+
+fn static_ascii_lower(s: String): String {
+  buf = Buf.new(s.size)
+  for i in 0..s.size {
+    b = s[i]
+    if b >= 65 && b <= 90 {
+      buf.push_byte(b + 32)
+    } else {
+      buf.push_byte(b)
+    }
+  }
+  buf.to_s()
+}
+
+fn trim_ows(s: String): String {
+  lo = 0
+  hi = s.size
+  while lo < hi && (s[lo] == 32 || s[lo] == 9) {
+    lo += 1
+  }
+  while hi > lo && (s[hi - 1] == 32 || s[hi - 1] == 9) {
+    hi -= 1
+  }
+  s[lo..hi]
+}
+
+fn normalize_mount_prefix(prefix: String): String {
+  p = prefix
+  if p.size == 0 || p[0] != 47 {
+    p = "/${p}"
+  }
+  while p.size > 1 && p[p.size - 1] == 47 {
+    p = p[0..(p.size - 1)]
+  }
+  p
+}
+
+fn normalize_root_dir(root_dir: String): String {
+  d = root_dir
+  while d.size > 1 && d[d.size - 1] == 47 {
+    d = d[0..(d.size - 1)]
+  }
+  d
+}
+
+fn qvalue_is_zero(raw_q: String): Bool {
+  q = trim_ows(raw_q)
+  if q.size == 0 {
+    return false
+  }
+  dots = 0
+  digits = 0
+  for i in 0..q.size {
+    b = q[i]
+    if b == 46 {
+      dots += 1
+      if dots > 1 { return false }
+    } else if b >= 48 && b <= 57 {
+      digits += 1
+      if b != 48 { return false }
+    } else {
+      return false
+    }
+  }
+  digits > 0
+}
+
+fn accepts_gzip(ae: String): Bool {
+  if ae.size == 0 {
+    return false
+  }
+  parts = ae.split(",")
+  for part in parts {
+    segs = part.split(";")
+    if segs.size == 0 {
+      continue
+    }
+    coding = static_ascii_lower(trim_ows(segs[0]))
+    if coding != "gzip" && coding != "x-gzip" {
+      continue
+    }
+    rejected = false
+    for j in 1..segs.size {
+      param = trim_ows(segs[j])
+      if param.size >= 2 {
+        p0 = param[0]
+        if (p0 == 113 || p0 == 81) && param[1] == 61 {
+          if qvalue_is_zero(param[2..]) {
+            rejected = true
+          }
+        }
+      }
+    }
+    if !rejected {
+      return true
+    }
+  }
+  false
+}
+
+pub fn mime_type_for(path: String): String {
+  lp = static_ascii_lower(path)
+  if lp.ends_with(".html") || lp.ends_with(".htm") { return "text/html; charset=utf-8" }
+  if lp.ends_with(".css") { return "text/css" }
+  if lp.ends_with(".js") || lp.ends_with(".mjs") { return "application/javascript" }
+  if lp.ends_with(".json") { return "application/json" }
+  if lp.ends_with(".svg") { return "image/svg+xml" }
+  if lp.ends_with(".png") { return "image/png" }
+  if lp.ends_with(".jpg") || lp.ends_with(".jpeg") { return "image/jpeg" }
+  if lp.ends_with(".webp") { return "image/webp" }
+  if lp.ends_with(".gif") { return "image/gif" }
+  if lp.ends_with(".ico") { return "image/x-icon" }
+  if lp.ends_with(".woff2") { return "font/woff2" }
+  if lp.ends_with(".woff") { return "font/woff" }
+  if lp.ends_with(".txt") { return "text/plain; charset=utf-8" }
+  if lp.ends_with(".xml") { return "application/xml" }
+  if lp.ends_with(".wasm") { return "application/wasm" }
+  "application/octet-stream"
+}
+
+fn safe_rel_path(rel: String): Bool {
+  if rel.size == 0 || rel[0] == 47 || rel[rel.size - 1] == 47 {
+    return false
+  }
+  for i in 0..rel.size {
+    b = rel[i]
+    if b == 0 || b == 92 {
+      return false
+    }
+    if b == 47 && i + 1 < rel.size && rel[i + 1] == 47 {
+      return false
+    }
+  }
+  if rel == "." || rel.starts_with("./") || rel.ends_with("/.") || rel.contains("/./") {
+    return false
+  }
+  if rel == ".." || rel.starts_with("../") || rel.ends_with("/..") || rel.contains("/../") {
+    return false
+  }
+  true
+}
+
+pub const class StaticMount {
+  pub prefix: String
+  pub root_dir: String
+  pub precompressed: Bool
+  pub max_file_bytes: Int
+  cache: sync.Mutex(StaticCacheState)
+
+  pub fn initialize(
+    prefix: String,
+    root_dir: String,
+    precompressed: Bool = true,
+    max_entries: Int = 256,
+    max_file_bytes: Int = 4194304
+  ) {
+    self.prefix = normalize_mount_prefix(prefix)
+    self.root_dir = normalize_root_dir(root_dir)
+    self.precompressed = precompressed
+    self.max_file_bytes = max_file_bytes
+    self.cache = sync.Mutex(StaticCacheState).new(StaticCacheState.new(if max_entries > 0 { max_entries } else { 1 }))
+  }
+
+  fn load_file(full_path: String, mt: Int): Bytes? {
+    hit = self.cache.with (st): Bytes? {
+      if ent = st.entries.get(full_path) {
+        if ent.mtime == mt {
+          return ent.data
+        }
+      }
+      nil
+    }
+    if bs = hit {
+      return bs
+    }
+    sz = fs.size(full_path) else _ { return nil }
+    if sz < 0 {
+      return nil
+    }
+    fresh = fs.read_bytes(full_path) else _ { return nil }
+    if sz <= self.max_file_bytes {
+      self.cache.with (st) {
+        if st.entries.size >= st.max_entries && !st.entries.has(full_path) {
+          st.entries = Hash(String, StaticEntry).new()
+        }
+        st.entries[full_path] = StaticEntry { mtime: mt, data: fresh }
+      }
+    }
+    fresh
+  }
+
+  pub fn handle(req: http.Request): http.Response? {
+    if req.method != "GET" && req.method != "HEAD" {
+      return nil
+    }
+    p = req.path
+    pfx = self.prefix
+    if !p.starts_with(pfx) {
+      return nil
+    }
+    rel = if pfx == "/" {
+      p[1..]
+    } else if p.size > pfx.size && p[pfx.size] == 47 {
+      p[(pfx.size + 1)..]
+    } else {
+      return nil
+    }
+    if rel.size == 0 || rel[rel.size - 1] == 47 {
+      return nil
+    }
+    if !safe_rel_path(rel) {
+      return http.Response.text("Forbidden", 403)
+    }
+    full = "${self.root_dir}/${rel}"
+    if fs.is_dir(full) {
+      return nil
+    }
+    plain_mt = fs.mtime_ns(full) else _ { return nil }
+    ct = mime_type_for(rel)
+    if self.precompressed && accepts_gzip(req.header("Accept-Encoding") ?? "") {
+      gz_path = "${full}.gz"
+      if !fs.is_dir(gz_path) {
+        if gz_mt = fs.mtime_ns(gz_path) {
+          if gz_mt >= plain_mt {
+            if bs = self.load_file(gz_path, gz_mt) {
+              return http.Response.bytes(bs, 200)
+                .header("Content-Type", ct)
+                .header("Content-Encoding", "gzip")
+                .header("Vary", "Accept-Encoding")
+            }
+          }
+        }
+      }
+    }
+    if bs = self.load_file(full, plain_mt) {
+      resp = http.Response.bytes(bs, 200).header("Content-Type", ct)
+      if self.precompressed {
+        resp = resp.header("Vary", "Accept-Encoding")
+      }
+      return resp
+    }
+    nil
+  }
+}
