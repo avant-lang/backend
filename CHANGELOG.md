@@ -1,5 +1,21 @@
 # Alumna for Avant Changelog
 
+## 0.3.0 - 2026-12-20
+
+### Added
+
+* **Static file serving (`alumna/static.av`, `App.static_dir`):** added `StaticMount` and `app.static_dir(prefix, dir, precompressed:, max_entries:, max_file_bytes:)` with nanosecond `fs.mtime_ns`-validated in-memory caching, case-insensitive MIME detection (`mime_type_for`), `HEAD` `Content-Length` preservation, RFC 9110 `Accept-Encoding` (`gzip`/`x-gzip`, `q=0`, `Vary: Accept-Encoding`) `.gz` sidecar negotiation with stale/orphaned sidecar protection, path-traversal / `.` / `//` blocking, uncached serving for files above `max_file_bytes`, and root-mount fallthrough to API routes.
+* **Concurrent SQLite WAL reader pool (`alumna/sqlite.av`):** added `read_conns: Int = 4` (capped at `16`) to `SqliteService.open(...)`, pooling independent `PRAGMA query_only=ON` WAL reader connections dispatched round-robin via `sync.AtomicInt` for named file-backed databases (falling back to the writer for `:memory:`, `file::memory:*`, `""` private temp databases, and `read_conns <= 0`), closed cleanly in `SqliteService.close()`.
+
+### Performance
+
+* **Zero-closure routing & JSON response fast path (`alumna/app.av`, `alumna/router.av`):** replaced the per-request route-resolution closure in `CompiledApp.handle_http` with `CompiledApp.resolve_service` and routed `:json` responses directly through `http.Response.json`.
+* **8-core high-concurrency benchmarks (`wrk -t8 -c512`, 8 worker threads, `0` errors):** `app.static_dir` (`.gz` sidecar) `157,327 req/s`, `MemoryService GET /:id` `354,811 req/s`, `MemoryService POST /` `138,961 req/s`, `MemoryService PATCH /:id` `100,735 req/s`, and `SqliteService GET /:id` (4 WAL readers) `167,818 req/s`.
+
+### Changed
+
+* Updated `README.md` with `StaticMount` / `app.static_dir(...)`, concurrent SQLite WAL reader documentation, and 8-core benchmark tables, and expanded `tests/test_security_hardening_and_lifecycle.av` (177/177 assertions across 5 suites).
+
 ## 0.2.0 - 2026-12-19
 
 ### Added
