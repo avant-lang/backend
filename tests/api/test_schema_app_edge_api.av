@@ -1,0 +1,240 @@
+import alumna {
+  App,
+  AppClient,
+  BuildError,
+  Context,
+  Record,
+  SameSite,
+  Schema,
+  ServiceError,
+  Session,
+  SessionStore,
+  dig_int,
+  dig_str,
+}
+import alumna.msgpack
+import std.fs
+import std.http
+import std.sync
+import std.testing
+import std.time
+
+fn mk_bytes(xs: Array(Int)): Bytes {
+  b = Buf.new(xs.size)
+  for x in xs {
+    b.push_byte(x)
+  }
+  b.to_bytes()
+}
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("App-level global hooks, optional/expiring/SameSite sessions, and BuildError configs", () {
+    events = sync.Mutex(Array(String)).new([])
+    sess_opt = Session.new(secure: false, same_site: SameSite.strict)
+    sess_exp = Session.new(store: SessionStore.memory(ttl: time.Duration.millis(20)), secure: true, same_site: SameSite.none)
+
+    app = App.new()
+      .before((ctx: Context): ServiceError? {
+        _ = ctx
+        events.with (a) { a.push("b1") }
+        nil
+      }, on: :all)
+      .before_all([
+        (ctx: Context): ServiceError? {
+          _ = ctx
+          events.with (a) { a.push("b2") }
+          nil
+        },
+      ], on: :create)
+      .after((ctx: Context): ServiceError? {
+        _ = ctx
+        events.with (a) { a.push("a1") }
+        nil
+      }, on: :create)
+      .after_all([
+        (ctx: Context): ServiceError? {
+          _ = ctx
+          events.with (a) { a.push("a2") }
+          nil
+        },
+      ], on: :create)
+      .after_commit((ctx: Context): ServiceError? {
+        _ = ctx
+        events.with (a) { a.push("ac1") }
+        nil
+      }, on: :create)
+      .after_commit_all([
+        (ctx: Context): ServiceError? {
+          _ = ctx
+          events.with (a) { a.push("ac2") }
+          nil
+        },
+      ], on: :create)
+      .on_error_all([
+        (ctx: Context): ServiceError? {
+          _ = ctx
+          events.with (a) { a.push("err") }
+          nil
+        },
+      ], on: :all)
+      .session(sess_opt, required: false)
+      .memory("/items")
+      .action("/login-strict", on: :create, handler: (ctx: Context): Record | ServiceError {
+        sid = sess_opt.start(ctx, ["u": "ada"])?
+        ["sid": sid]
+      })
+      .action("/login-short", on: :create, handler: (ctx: Context): Record | ServiceError {
+        sid = sess_exp.start(ctx, ["u": "bob"])?
+        ["sid": sid]
+      })
+      .memory("/short-priv", setup: (s) {
+        _ = s.session(sess_exp, required: true)
+      })
+
+    c = AppClient.from_app(app) else _ { panic("app") }
+
+    // Optional app-level session allows anonymous POST and runs all global hooks
+    r_cr = c.post("/items", ["k": "v"])
+    t.check_eq(r_cr.status(), 201, "app-level hooks + optional session POST -> 201")
+    t.check(events.with (a): Bool { a.size == 6 && a[0] == "b1" && a[1] == "b2" && a[2] == "a1" && a[3] == "a2" && a[4] == "ac1" && a[5] == "ac2" }, "all 6 global hook phases ran in order")
+
+    // Trigger app-level on_error_all
+    t.check_eq(c.get("/items/does-not-exist").status(), 404, "missing item -> 404")
+    t.check(events.with (a): Bool { a.size >= 7 && a[a.size - 1] == "err" }, "app-level on_error_all ran")
+
+    // SameSite=Strict & SameSite=None + Secure cookie attributes, plus session TTL expiration
+    r_strict = c.post("/login-strict", ["x": 1])
+    t.check_eq(r_strict.status(), 201, "login-strict -> 201")
+    t.check((r_strict.header("Set-Cookie") ?? "").contains("SameSite=Strict"), "Set-Cookie has SameSite=Strict")
+
+    r_short = c.post("/login-short", ["x": 1])
+    t.check_eq(r_short.status(), 201, "login-short -> 201")
+    sc_hdr = r_short.header("Set-Cookie") ?? ""
+    t.check(sc_hdr.contains("SameSite=None") && sc_hdr.contains("Secure"), "Set-Cookie has SameSite=None and Secure")
+    short_rec = r_short.json_record() else _ { panic("short") }
+    sid_short = dig_str(short_rec, "sid") ?? ""
+    time.sleep_ms(40)
+    t.check_eq(c.get("/short-priv", headers: [http.Header { name: "Cookie", value: "alumna_sid=${sid_short}" }]).status(), 401, "expired session -> 401")
+
+    // Remaining BuildError config validations
+    t.check(switch App.new().rate_limit(0).compile() { case BuildError { true } else { false } }, "rate_limit(0) -> BuildError")
+    t.check(switch App.new().jwt("s", leeway: time.Duration.seconds(-1)).compile() { case BuildError { true } else { false } }, "jwt negative leeway -> BuildError")
+    t.check(switch App.new().every(time.Duration.zero(), () { }).compile() { case BuildError { true } else { false } }, "every(0) -> BuildError")
+    t.check(switch App.new().sqlite("/s", "").sqlite("/s", "").compile() { case BuildError { true } else { false } }, "duplicate sqlite path -> BuildError")
+    t.check(switch App.new().sqlite("/bad", "/nonexistent_dir_xyz/db.sqlite").compile() { case BuildError { true } else { false } }, "unopenable sqlite path -> BuildError")
+    nil
+  })
+
+  t.test("Strict schema, nullability, read_only defaults, $unset errors, and dot-path queries", () {
+    meta_sc = Schema.new().str("author", min_length: 1)
+    sc = Schema.new(strict: true)
+      .str("title", min_length: 1)
+      .str("nick", required: false, nullable: true)
+      .str("tag", required: false, nullable: false)
+      .str("status", required: false, read_only: true, default: "draft")
+      .hash("meta", sub: meta_sc, required: false)
+
+    app = App.new().memory("/docs", schema: sc)
+    c = AppClient.from_app(app) else _ { panic("docs") }
+
+    // Strict mode rejects unknown field on POST
+    t.check_eq(c.post("/docs", ["title": "hi", "extra": 1]).status(), 422, "strict schema rejects unknown field -> 422")
+    // nullable: false rejects explicit null; nullable: true accepts null; read_only default injected
+    t.check_eq(c.post("/docs", ["title": "hi", "tag": nil]).status(), 422, "nullable:false rejects null -> 422")
+    r_ok = c.post("/docs", ["title": "Doc 1", "nick": nil, "meta": ["author": "Ada"]])
+    t.check_eq(r_ok.status(), 201, "nullable:true accepts null -> 201")
+    rec_ok = r_ok.json_record() else _ { panic("rec_ok") }
+    t.check_eq(dig_str(rec_ok, "status") ?? "", "draft", "read_only default injected on create")
+    did = dig_str(rec_ok, "id") ?? ""
+
+    // PATCH $unset edge cases: read_only field, unknown field (strict), non-hash $unset, null $unset
+    t.check_eq(c.patch("/docs/${did}", ["$unset": ["status": true]]).status(), 422, "cannot $unset read_only field -> 422")
+    t.check_eq(c.patch("/docs/${did}", ["$unset": ["bogus": true]]).status(), 422, "strict $unset unknown field -> 422")
+    t.check_eq(c.patch("/docs/${did}", ["$unset": "bad"]).status(), 422, "non-hash $unset -> 422")
+    t.check_eq(c.patch("/docs/${did}", ["$unset": nil]).status(), 422, "null $unset -> 422")
+
+    // Nested dot-path query exercises Schema.find_field across sub-schemas
+    r_dot = c.get("/docs?meta.author=Ada").json_records() else _ { panic("dot") }
+    t.check_eq(r_dot.size, 1, "nested dot-path query meta.author=Ada matched 1 doc")
+    nil
+  })
+
+  t.test("MessagePack wire types (nil, neg int, bin) and malformed MessagePack -> 400", () {
+    app = App.new().memory("/mp2")
+    c = AppClient.from_app(app) else _ { panic("mp2") }
+    mp_hdrs = [
+      http.Header { name: "Content-Type", value: "application/msgpack" },
+      http.Header { name: "Accept", value: "application/msgpack" },
+    ]
+
+    // Round-trip nil, negative int, and binary bytes
+    body = msgpack.encode_record(["neg": -42, "empty": nil, "raw": mk_bytes([1, 2, 3])]) else _ { panic("enc") }
+    r_ok = c.request("POST", "/mp2", body: body, headers: mp_hdrs)
+    t.check_eq(r_ok.status(), 201, "mp nil/neg/bin POST -> 201")
+    dec = msgpack.decode_record(r_ok.raw.body) else _ { panic("dec") }
+    t.check_eq(dig_int(dec, "neg") ?? 0, -42, "mp negative int preserved")
+
+    // Malformed MessagePack: truncated map, trailing bytes, non-map root (array), non-finite NaN float
+    t.check_eq(c.request("POST", "/mp2", body: mk_bytes([0x81, 0xa1, 97]), headers: mp_hdrs).status(), 400, "mp truncated -> 400")
+    t.check_eq(c.request("POST", "/mp2", body: mk_bytes([0x80, 0x00]), headers: mp_hdrs).status(), 400, "mp trailing bytes -> 400")
+    t.check_eq(c.request("POST", "/mp2", body: mk_bytes([0x92, 1, 2]), headers: mp_hdrs).status(), 400, "mp array root -> 400")
+    // map {"x": NaN} = 0x81, 0xa1, 'x', 0xcb, 0x7f, 0xf8, 0,0,0,0,0,0
+    t.check_eq(c.request("POST", "/mp2", body: mk_bytes([0x81, 0xa1, 120, 0xcb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0]), headers: mp_hdrs).status(), 400, "mp NaN float -> 400")
+    nil
+  })
+
+  t.test("Typed unique constraints, missing-ID writes, and router/query boundaries on Memory & SQLite", () {
+    sc = Schema.new()
+      .int("code", unique: true, indexed: true)
+      .float("ratio", unique: true)
+      .bool("flag", required: false)
+      .time("at", required: false)
+      .bytes("tok", required: false)
+
+    // Memory adapter
+    c_mem = AppClient.from_app(App.new().memory("/things", schema: sc)) else _ { panic("mem") }
+    t.check_eq(c_mem.post("/things", ["code": 1, "ratio": 1.5, "flag": true, "at": "2025-01-01T00:00:00Z", "tok": [1, 2]]).status(), 201, "mem create 1")
+    t.check_eq(c_mem.post("/things", ["code": 2, "ratio": 2.5, "flag": false, "at": "2025-02-01T00:00:00Z", "tok": [1, 3]]).status(), 201, "mem create 2")
+    t.check_eq(c_mem.post("/things", ["code": 1, "ratio": 9.5]).status(), 422, "mem duplicate int unique -> 422")
+    t.check_eq(c_mem.post("/things", ["code": 9, "ratio": 1.5]).status(), 422, "mem duplicate float unique -> 422")
+    t.check_eq(c_mem.put("/things/999", ["code": 9, "ratio": 9.5]).status(), 404, "mem PUT missing -> 404")
+    t.check_eq(c_mem.patch("/things/999", ["flag": true]).status(), 404, "mem PATCH missing -> 404")
+    t.check_eq(c_mem.delete("/things/999").status(), 404, "mem DELETE missing -> 404")
+
+    // Router & query edge cases: 405 on collection PUT/PATCH/DELETE, percent-encoded ID, $limit=0, $sort=1/-1, unknown $op
+    t.check_eq(c_mem.put("/things", ["code": 3, "ratio": 3.5]).status(), 405, "PUT collection -> 405")
+    t.check_eq(c_mem.patch("/things", ["flag": true]).status(), 405, "PATCH collection -> 405")
+    t.check_eq(c_mem.delete("/things").status(), 405, "DELETE collection -> 405")
+    t.check_eq(c_mem.get("/things/no%20such%20id").status(), 404, "percent-encoded missing id -> 404")
+    r_lim0 = c_mem.get("/things?$limit=0&$skip=0&$sort=code:-1").json_records() else _ { panic("lim0") }
+    t.check_eq(r_lim0.size, 0, "$limit=0 returns empty list")
+    r_s1 = c_mem.get("/things?$sort=code:1").json_records() else _ { panic("s1") }
+    t.check_eq(dig_int(r_s1[0], "code") ?? 0, 1, "$sort=code:1 ascending")
+    t.check_eq(c_mem.get("/things?code[$gt]=not_an_int").status(), 400, "invalid int filter coercion -> 400")
+    // Sort by Bytes & Time fields
+    t.check_eq(c_mem.get("/things?$sort=tok:desc").status(), 200, "mem sort by Bytes -> 200")
+    t.check_eq(c_mem.get("/things?$sort=at:desc").status(), 200, "mem sort by Time -> 200")
+
+    // SQLite adapter: typed unique constraints + missing-ID PATCH/DELETE + Time/Bytes
+    db_path = "/tmp/alumna_api_round2_sqlite.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    c_sql = AppClient.from_app(App.new().sqlite("/things", db_path, table: "things", schema: sc)) else _ { panic("sql") }
+    c_sql.target.create_indexes() else _ { panic("idx") }
+    t.check_eq(c_sql.post("/things", ["code": 1, "ratio": 1.5, "flag": true, "at": "2025-01-01T00:00:00Z", "tok": [1, 2]]).status(), 201, "sql create 1")
+    t.check_eq(c_sql.post("/things", ["code": 1, "ratio": 9.5]).status(), 422, "sql duplicate int unique -> 422")
+    t.check_eq(c_sql.post("/things", ["code": 9, "ratio": 1.5]).status(), 422, "sql duplicate float unique -> 422")
+    t.check_eq(c_sql.patch("/things/999", ["flag": true]).status(), 404, "sql PATCH missing -> 404")
+    t.check_eq(c_sql.delete("/things/999").status(), 404, "sql DELETE missing -> 404")
+    c_sql.target.close()
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  t.finish()
+}
