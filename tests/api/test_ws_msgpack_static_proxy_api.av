@@ -1,0 +1,185 @@
+import alumna {
+  App,
+  AppClient,
+  BuildError,
+  Connections,
+  Context,
+  Record,
+  Schema,
+  ServiceError,
+  SocketClient,
+  dig_str,
+}
+import alumna.msgpack
+import std.fs
+import std.http
+import std.testing
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("WebSocket protocol: find, get, unwatch, bad JSON, unknown method, oversized frame", () {
+    conns = Connections.memory()
+    sc = Schema.new().str("text", min_length: 1)
+    app = App.new()
+      .connections(conns)
+      .max_body_size(256)
+      .memory("/notes", schema: sc)
+      .action("/sub", on: :create, handler: (ctx: Context): Record | ServiceError {
+        if cid = ctx.connection_id { conns.watch(cid, "room:1") }
+        ["ok": true]
+      })
+      .action("/unsub", on: :create, handler: (ctx: Context): Record | ServiceError {
+        if cid = ctx.connection_id { conns.unwatch(cid, "room:1") }
+        ["ok": true]
+      })
+
+    compiled = app.compile() else _ { panic("compile") }
+    ws = SocketClient.open(compiled, ws_id: 1)
+
+    // Create 2 notes, then find with $limit/$sort and get by ID over WS
+    r1 = ws.call(:create, "/notes", id: 1, data: ["text": "first"]) else _ { panic("r1") }
+    t.check(r1.has("result"), "ws create 1 -> result")
+    _ = ws.call(:create, "/notes", id: 2, data: ["text": "second"])
+    r_find = ws.call(:find, "/notes", id: 3, params: ["$limit": "1", "$sort": "text:desc"]) else _ { panic("r_find") }
+    t.check(r_find.has("result"), "ws find with $limit & $sort")
+    r_get = ws.call(:get, "/notes", id: 4, resource_id: "1") else _ { panic("r_get") }
+    t.check(r_get.has("result"), "ws get by id")
+
+    // Watch, unwatch, verify no topic push after unwatch
+    _ = ws.call(:create, "/sub", id: 5)
+    _ = ws.call(:create, "/unsub", id: 6)
+    t.check_eq(conns.send_topic("room:1", "ignored"), 0, "no push after unwatch")
+
+    // Invalid JSON -> 400; unknown method -> 400/405; oversized frame -> 413
+    r_bad = ws.send_raw("{not-json")
+    t.check(r_bad.contains("400"), "ws invalid JSON -> 400")
+    r_unk = ws.send_raw("{\"id\":7,\"method\":\"bogus\",\"path\":\"/notes\"}")
+    t.check(r_unk.contains("400") || r_unk.contains("405"), "ws unknown method rejected")
+    big = Buf.new(320)
+    for _i in 0..300 {
+      _ = _i
+      big.push_byte(97)
+    }
+    r_big = ws.send_raw("{\"id\":8,\"method\":\"create\",\"path\":\"/notes\",\"data\":{\"text\":\"${big.to_s()}\"}}")
+    t.check(r_big.contains("413"), "ws oversized frame -> 413")
+    ws.close()
+    compiled.close()
+    nil
+  })
+
+  t.test("MessagePack full CRUD & error negotiation (PUT, PATCH, DELETE, 404, 422)", () {
+    sc = Schema.new()
+      .str("name", min_length: 2)
+      .float("score", required: false)
+      .bool("ok", required: false)
+      .array_of("nums", :int, required: false)
+      .hash("extra", sub: Schema.new().str("k", required: false), required: false)
+
+    app = App.new().memory("/mp", schema: sc)
+    c = AppClient.from_app(app) else _ { panic("mp") }
+    mp_hdrs = [
+      http.Header { name: "Content-Type", value: "application/msgpack" },
+      http.Header { name: "Accept", value: "application/msgpack" },
+    ]
+
+    // POST complex nested record
+    body1 = msgpack.encode_record(["name": "item1", "score": 3.5, "ok": true, "nums": [1, 2, 3], "extra": ["k": "v"]]) else _ { panic("enc1") }
+    r1 = c.request("POST", "/mp", body: body1, headers: mp_hdrs)
+    t.check_eq(r1.status(), 201, "mp POST -> 201")
+    rec1 = msgpack.decode_record(r1.raw.body) else _ { panic("dec1") }
+    id1 = dig_str(rec1, "id") ?? ""
+
+    // PUT & PATCH over MessagePack
+    put_b = msgpack.encode_record(["name": "updated", "score": 9.25, "ok": false]) else _ { panic("enc_put") }
+    r_put = c.request("PUT", "/mp/${id1}", body: put_b, headers: mp_hdrs)
+    t.check_eq(r_put.status(), 200, "mp PUT -> 200")
+    pat_b = msgpack.encode_record(["score": 10.0]) else _ { panic("enc_pat") }
+    r_patch = c.request("PATCH", "/mp/${id1}", body: pat_b, headers: mp_hdrs)
+    t.check_eq(r_patch.status(), 200, "mp PATCH -> 200")
+
+    // 422 validation error & 404 error encoded as MessagePack
+    bad_b = msgpack.encode_record(["name": "x"]) else _ { panic("enc_bad") }
+    r_422 = c.request("POST", "/mp", body: bad_b, headers: mp_hdrs)
+    t.check_eq(r_422.status(), 422, "mp 422 -> 422")
+    t.check((r_422.header("Content-Type") ?? "").contains("application/msgpack"), "mp 422 Content-Type")
+    r_404 = c.request("GET", "/mp/missing", headers: [http.Header { name: "Accept", value: "application/msgpack" }])
+    t.check_eq(r_404.status(), 404, "mp 404 -> 404")
+    t.check((r_404.header("Content-Type") ?? "").contains("application/msgpack"), "mp 404 Content-Type")
+
+    // DELETE over MessagePack
+    r_del = c.request("DELETE", "/mp/${id1}", headers: [http.Header { name: "Accept", value: "application/msgpack" }])
+    t.check_eq(r_del.status(), 204, "mp DELETE -> 204")
+    nil
+  })
+
+  t.test("Static MIME/qvalue/root, routing edges, and Forwarded/X-Real-IP/IPv6 proxy trust", () {
+    sdir = "/tmp/alumna_api_static_extra"
+    _ = fs.remove_dir_all(sdir)
+    _ = fs.make_dir("${sdir}/sub")
+    _ = fs.write("${sdir}/style.css", "body{}")
+    _ = fs.write("${sdir}/data.json", "{}")
+    _ = fs.write("${sdir}/icon.svg", "<svg/>")
+    _ = fs.write("${sdir}/note.txt", "hello")
+    _ = fs.write("${sdir}/mod.wasm", "wasm")
+    _ = fs.write("${sdir}/raw.bin", "bin")
+    _ = fs.write_bytes("${sdir}/note.txt.gz", "gz-note".bytes)
+
+    app_st = App.new()
+      .static_dir("/", sdir)
+      .trust_proxies(:list, ["127.0.0.0/8", "2001:db8::/32", "10.0.0.0/8"])
+      .action("/whoami", on: :find, handler: (ctx: Context): Record | ServiceError {
+        ["ip": ctx.remote_ip, "q": ctx.params.get("q") ?? ""]
+      })
+    c_st = AppClient.from_app(app_st) else _ { panic("st") }
+
+    // Multiple MIME types & root static mount
+    t.check_eq(c_st.get("/style.css").header("Content-Type") ?? "", "text/css", "static css MIME")
+    t.check_eq(c_st.get("/data.json").header("Content-Type") ?? "", "application/json", "static json MIME")
+    t.check_eq(c_st.get("/icon.svg").header("Content-Type") ?? "", "image/svg+xml", "static svg MIME")
+    t.check_eq(c_st.get("/mod.wasm").header("Content-Type") ?? "", "application/wasm", "static wasm MIME")
+    t.check_eq(c_st.get("/raw.bin").header("Content-Type") ?? "", "application/octet-stream", "static bin MIME")
+
+    // Accept-Encoding: gzip;q=0 forces uncompressed; br, gzip serves .gz
+    r_q0 = c_st.get("/note.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0" }])
+    t.check(if _ = r_q0.header("Content-Encoding") { false } else { true }, "gzip;q=0 served uncompressed")
+    r_br = c_st.get("/note.txt", headers: [http.Header { name: "Accept-Encoding", value: "br, gzip" }])
+    t.check_eq(r_br.header("Content-Encoding") ?? "", "gzip", "br, gzip served precompressed")
+
+    // Missing file, directory path, unknown route -> 404; trailing slash & URL-encoded query
+    t.check_eq(c_st.get("/missing.txt").status(), 404, "missing static -> 404")
+    t.check_eq(c_st.get("/sub").status(), 404, "static directory -> 404")
+    t.check_eq(c_st.get("/no-such-route").status(), 404, "unknown route -> 404")
+    r_enc = c_st.get("/whoami/?q=hello%20world")
+    t.check_eq(r_enc.status(), 200, "trailing slash normalized -> 200")
+    enc_recs = r_enc.json_records() else _ { panic("enc") }
+    t.check_eq(dig_str(enc_recs[0], "q") ?? "", "hello world", "URL-encoded query decoded")
+
+    // Proxy trust: Forwarded with IPv6 CIDR & X-Real-IP with :all
+    r_fwd = c_st.get("/whoami", headers: [http.Header { name: "Forwarded", value: "for=198.51.100.9, for=\"[2001:db8::2]:443\"" }])
+    fwd_recs = r_fwd.json_records() else _ { panic("fwd") }
+    t.check_eq(dig_str(fwd_recs[0], "ip") ?? "", "198.51.100.9", "Forwarded resolved through trusted IPv6 CIDR")
+
+    app_all = App.new()
+      .trust_proxies(:all)
+      .action("/whoami", on: :find, handler: (ctx: Context): Record | ServiceError { ["ip": ctx.remote_ip] })
+    c_all = AppClient.from_app(app_all) else _ { panic("all") }
+    r_xri = c_all.get("/whoami", headers: [http.Header { name: "X-Real-IP", value: "203.0.113.42:8080" }])
+    xri_recs = r_xri.json_records() else _ { panic("xri") }
+    t.check_eq(dig_str(xri_recs[0], "ip") ?? "", "203.0.113.42", "X-Real-IP resolved under :all")
+
+    _ = fs.remove_dir_all(sdir)
+    nil
+  })
+
+  t.test("App.compile() rejects invalid configurations with typed BuildError", () {
+    t.check(switch App.new().memory("/dup").memory("/dup").compile() { case BuildError { true } else { false } }, "duplicate mount -> BuildError")
+    t.check(switch App.new().cors(origins: ["*"], credentials: true).compile() { case BuildError { true } else { false } }, "wildcard CORS + credentials -> BuildError")
+    t.check(switch App.new().jwt("").compile() { case BuildError { true } else { false } }, "empty JWT secret -> BuildError")
+    t.check(switch App.new().trust_proxies(:list, ["not-a-cidr/99"]).compile() { case BuildError { true } else { false } }, "invalid CIDR -> BuildError")
+    t.check(switch App.new().max_body_size(-1).compile() { case BuildError { true } else { false } }, "negative max_body_size -> BuildError")
+    nil
+  })
+
+  t.finish()
+}

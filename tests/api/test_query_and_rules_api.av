@@ -1,0 +1,253 @@
+import alumna {
+  App,
+  AppClient,
+  Context,
+  Record,
+  Schema,
+  ServiceConfig,
+  ServiceError,
+  dig_array,
+  dig_bool,
+  dig_float,
+  dig_int,
+  dig_record,
+  dig_str,
+  jwt_encode,
+}
+import std.fs
+import std.http
+import std.testing
+import std.time
+
+fn run_query_matrix(t: std.testing.Test, c: AppClient, label: String) {
+  // Seed 5 varied records (String, Int, Float64, Bool, optional Nil)
+  t.check_eq(c.post("/items", ["name": "alpha", "qty": 10, "price": 1.5, "active": true, "note": "first"]).status(), 201, "${label}: seed 1")
+  t.check_eq(c.post("/items", ["name": "beta", "qty": 20, "price": 2.5, "active": false, "note": "second"]).status(), 201, "${label}: seed 2")
+  t.check_eq(c.post("/items", ["name": "gamma", "qty": 30, "price": 3.5, "active": true]).status(), 201, "${label}: seed 3")
+  t.check_eq(c.post("/items", ["name": "delta", "qty": 20, "price": 4.5, "active": false, "note": "fourth"]).status(), 201, "${label}: seed 4")
+  t.check_eq(c.post("/items", ["name": "epsilon", "qty": 50, "price": 5.5, "active": true]).status(), 201, "${label}: seed 5")
+
+  // $eq, $ne, $gt, $gte, $lt, $lte across Int, Float64, Bool, String
+  r_eq = c.get("/items?qty[$eq]=20").json_records() else _ { panic("eq") }
+  t.check_eq(r_eq.size, 2, "${label}: $eq qty==20")
+  r_ne = c.get("/items?active[$ne]=true").json_records() else _ { panic("ne") }
+  t.check_eq(r_ne.size, 2, "${label}: $ne active!=true")
+  r_gt = c.get("/items?price[$gt]=2.5").json_records() else _ { panic("gt") }
+  t.check_eq(r_gt.size, 3, "${label}: $gt price>2.5")
+  r_gte = c.get("/items?qty[$gte]=30").json_records() else _ { panic("gte") }
+  t.check_eq(r_gte.size, 2, "${label}: $gte qty>=30")
+  r_lt = c.get("/items?price[$lt]=3.5").json_records() else _ { panic("lt") }
+  t.check_eq(r_lt.size, 2, "${label}: $lt price<3.5")
+  r_lte = c.get("/items?qty[$lte]=20").json_records() else _ { panic("lte") }
+  t.check_eq(r_lte.size, 3, "${label}: $lte qty<=20")
+
+  // $in, $nin, string comparison, bool equality
+  r_in = c.get("/items?name[$in]=alpha,gamma,epsilon").json_records() else _ { panic("in") }
+  t.check_eq(r_in.size, 3, "${label}: $in names")
+  r_nin = c.get("/items?name[$nin]=alpha,beta").json_records() else _ { panic("nin") }
+  t.check_eq(r_nin.size, 3, "${label}: $nin names")
+  r_bool = c.get("/items?active=false").json_records() else _ { panic("bool") }
+  t.check_eq(r_bool.size, 2, "${label}: active=false")
+
+  // Multi-field $sort (asc + desc), $skip, $limit, and max_query_limit clamping
+  r_sort = c.get("/items?$sort=qty:asc,price:desc&$skip=1&$limit=2").json_records() else _ { panic("sort") }
+  t.check_eq(r_sort.size, 2, "${label}: multi-field sort + skip + limit")
+  t.check_eq(dig_str(r_sort[0], "name") ?? "", "delta", "${label}: qty=20 price=4.5 before beta")
+  t.check_eq(dig_str(r_sort[1], "name") ?? "", "beta", "${label}: qty=20 price=2.5 second")
+
+  // default_query_limit=3 and max_query_limit=4 enforcement
+  r_def = c.get("/items").json_records() else _ { panic("def") }
+  t.check_eq(r_def.size, 3, "${label}: default_query_limit=3 applied")
+  r_cap = c.get("/items?$limit=100").json_records() else _ { panic("cap") }
+  t.check_eq(r_cap.size, 4, "${label}: max_query_limit=4 clamped")
+
+  // $select include (single and multi-field)
+  r_inc = c.get("/items?$select=name,qty&$limit=1").json_records() else _ { panic("inc") }
+  t.check(r_inc.size == 1 && r_inc[0].has("name") && r_inc[0].has("qty") && !r_inc[0].has("price"), "${label}: $select include multi")
+  r_one = c.get("/items?$select=name&$limit=1").json_records() else _ { panic("one") }
+  t.check(r_one.size == 1 && r_one[0].has("name") && !r_one[0].has("qty") && !r_one[0].has("price"), "${label}: $select include single")
+
+  // Malformed query params -> 400
+  t.check_eq(c.get("/items?$skip=-1").status(), 400, "${label}: negative $skip -> 400")
+  t.check_eq(c.get("/items?$limit=abc").status(), 400, "${label}: non-int $limit -> 400")
+}
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("Full query & filter matrix on MemoryService and SqliteService", () {
+    sc = Schema.new()
+      .str("name", min_length: 1, indexed: true)
+      .int("qty", indexed: true)
+      .float("price")
+      .bool("active")
+      .str("note", required: false)
+
+    app_mem = App.new()
+      .default_query_limit(3)
+      .max_query_limit(4)
+      .memory("/items", schema: sc)
+    c_mem = AppClient.from_app(app_mem) else _ { panic("mem") }
+    run_query_matrix(t, c_mem, "memory")
+
+    db_path = "/tmp/alumna_api_query_matrix.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    app_sql = App.new()
+      .default_query_limit(3)
+      .max_query_limit(4)
+      .sqlite("/items", db_path, table: "items", schema: sc)
+    c_sql = AppClient.from_app(app_sql) else _ { panic("sql") }
+    c_sql.target.create_indexes() else _ { panic("idx") }
+    run_query_matrix(t, c_sql, "sqlite")
+    c_sql.target.close()
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  t.test("JWT, CORS, RateLimit key_fn, rule hooks, dig_* helpers, and ServiceError statuses", () {
+    secret = "jwt-edge-secret"
+    sc = Schema.new()
+      .str("title", min_length: 1)
+      .int("count", required: false, default: 1)
+      .float("rating", required: false, default: 4.5)
+      .bool("published", required: false, default: false)
+      .array_of("tags", :str, required: false)
+      .hash("meta", sub: Schema.new().str("author", min_length: 1), required: false)
+
+    app = App.new()
+      .cors(
+        origins: ["https://allowed.example"],
+        methods: ["GET", "POST"],
+        headers: ["Content-Type", "X-API-Key"],
+        max_age: time.Duration.seconds(600)
+      )
+      .rate_limit(
+        2,
+        window: time.Duration.seconds(60),
+        key_fn: (ctx: Context): String { ctx.headers.get("x-api-key") ?? ctx.remote_ip }
+      )
+      .memory("/articles", schema: sc, setup: (s: ServiceConfig) {
+        _ = s.jwt(secret, iss: "issuer-a", aud: "aud-a", leeway: time.Duration.seconds(10), on: :create)
+          .before_all([
+            (ctx: Context): ServiceError? {
+              ctx.store["trace"] = "ok"
+              ctx.store["n"] = 7
+              ctx.store["flag"] = true
+              ctx.store["ratio"] = 1.25
+              ctx.store["bag"] = ["k": "v"]
+              if (ctx.headers.get("x-short") ?? "") == "1" {
+                ctx.set_record(["short": true])
+              }
+              nil
+            },
+          ], on: :all)
+          .after_all([
+            (ctx: Context): ServiceError? {
+              // Exercise typed context accessors and dig_* on real payloads
+              _ = ctx.store_str("trace")
+              _ = ctx.store_int("n")
+              _ = ctx.store_bool("flag")
+              _ = ctx.store_float("ratio")
+              _ = ctx.store_record("bag")
+              _ = ctx.data_str("title")
+              _ = ctx.data_int("count")
+              _ = ctx.data_float("rating")
+              _ = ctx.data_bool("published")
+              _ = ctx.data_array("tags")
+              _ = ctx.data_record("meta")
+              if rec = ctx.result.record() {
+                author = dig_str(rec, "meta.author") ?? "anon"
+                cnt = dig_int(rec, "count") ?? 0
+                rat = dig_float(rec, "rating") ?? 0.0
+                pub_f = dig_bool(rec, "published") ?? false
+                tags = dig_array(rec, "tags") ?? []
+                meta_r = dig_record(rec, "meta")
+                rec["summary"] = "${author}:${cnt}:${rat}:${pub_f}:${tags.size}:${if _ = meta_r { 1 } else { 0 }}"
+                ctx.set_record(rec)
+              }
+              ctx.http.set_header("X-Custom-Out", "enriched")
+              nil
+            },
+          ], on: :create)
+          .on_error((ctx: Context): ServiceError? {
+            if (ctx.headers.get("x-rewrite-err") ?? "") == "1" {
+              return ServiceError.conflict("rewritten conflict")
+            }
+            nil
+          }, on: :all)
+      })
+      .action("/err/403", on: :find, handler: (_ctx: Context): Record | ServiceError { ServiceError.forbidden("no access") })
+      .action("/err/409", on: :find, handler: (_ctx: Context): Record | ServiceError { ServiceError.conflict("already exists") })
+      .action("/err/500", on: :find, handler: (_ctx: Context): Record | ServiceError { ServiceError.internal("boom") })
+      .action("/err/503", on: :find, handler: (_ctx: Context): Record | ServiceError { ServiceError.service_unavailable("down") })
+
+    c = AppClient.from_app(app) else _ { panic("app") }
+
+    // CORS: disallowed origin gets no ACAO; allowed preflight gets Max-Age & Allow-Headers
+    r_bad_o = c.request("OPTIONS", "/articles", headers: [http.Header { name: "Origin", value: "https://evil.example" }])
+    t.check(if _ = r_bad_o.header("Access-Control-Allow-Origin") { false } else { true }, "disallowed origin has no ACAO")
+    r_ok_o = c.request("OPTIONS", "/articles", headers: [
+      http.Header { name: "Origin", value: "https://allowed.example" },
+      http.Header { name: "Access-Control-Request-Headers", value: "X-API-Key" },
+    ])
+    t.check_eq(r_ok_o.status(), 204, "allowed CORS preflight -> 204")
+    t.check_eq(r_ok_o.header("Access-Control-Max-Age") ?? "", "600", "CORS Max-Age header")
+
+    // JWT edge cases: missing Bearer prefix, wrong signature, wrong iss, wrong aud, future nbf, leeway valid
+    now_s = time.now().sec
+    k_h = http.Header { name: "X-API-Key", value: "jwt-1" }
+    t.check_eq(c.post("/articles", ["title": "a"], headers: [k_h, http.Header { name: "Authorization", value: "Basic abc" }]).status(), 401, "non-Bearer auth -> 401")
+    bad_sig = jwt_encode(["sub": "1", "exp": now_s + 60, "iss": "issuer-a", "aud": "aud-a"], "wrong-secret") else _ { panic("bs") }
+    t.check_eq(c.post("/articles", ["title": "a"], headers: [http.Header { name: "X-API-Key", value: "jwt-2" }, http.Header { name: "Authorization", value: "Bearer ${bad_sig}" }]).status(), 401, "wrong JWT secret -> 401")
+    bad_iss = jwt_encode(["sub": "1", "exp": now_s + 60, "iss": "other", "aud": "aud-a"], secret) else _ { panic("bi") }
+    t.check_eq(c.post("/articles", ["title": "a"], headers: [http.Header { name: "X-API-Key", value: "jwt-3" }, http.Header { name: "Authorization", value: "Bearer ${bad_iss}" }]).status(), 401, "wrong JWT iss -> 401")
+    bad_aud = jwt_encode(["sub": "1", "exp": now_s + 60, "iss": "issuer-a", "aud": "other"], secret) else _ { panic("ba") }
+    t.check_eq(c.post("/articles", ["title": "a"], headers: [http.Header { name: "X-API-Key", value: "jwt-4" }, http.Header { name: "Authorization", value: "Bearer ${bad_aud}" }]).status(), 401, "wrong JWT aud -> 401")
+    fut_nbf = jwt_encode(["sub": "1", "exp": now_s + 600, "nbf": now_s + 120, "iss": "issuer-a", "aud": "aud-a"], secret) else _ { panic("fn") }
+    t.check_eq(c.post("/articles", ["title": "a"], headers: [http.Header { name: "X-API-Key", value: "jwt-5" }, http.Header { name: "Authorization", value: "Bearer ${fut_nbf}" }]).status(), 401, "future JWT nbf -> 401")
+
+    // Leeway-accepted token + after_all enrichment + expose_headers
+    leeway_tok = jwt_encode(["sub": "1", "exp": now_s - 2, "iss": "issuer-a", "aud": "aud-a"], secret) else _ { panic("lw") }
+    r_cr = c.post("/articles", ["title": "Hello", "count": 3, "rating": 4.5, "published": true, "tags": ["a", "b"], "meta": ["author": "Ada"]], headers: [
+      http.Header { name: "X-API-Key", value: "jwt-ok" },
+      http.Header { name: "Origin", value: "https://allowed.example" },
+      http.Header { name: "Authorization", value: "Bearer ${leeway_tok}" },
+    ])
+    t.check_eq(r_cr.status(), 201, "JWT within leeway accepted -> 201")
+    t.check_eq(r_cr.header("X-Custom-Out") ?? "", "enriched", "after_all custom response header")
+    t.check_eq(r_cr.header("Access-Control-Allow-Origin") ?? "", "https://allowed.example", "CORS ACAO on POST")
+    cr_rec = r_cr.json_record() else _ { panic("cr_rec") }
+    t.check((dig_str(cr_rec, "summary") ?? "").starts_with("Ada:3:"), "after_all dig_* summary populated")
+
+    // Short-circuit via ctx.set_record in before_all
+    r_sc = c.get("/articles", headers: [http.Header { name: "X-API-Key", value: "sc-1" }, http.Header { name: "X-Short", value: "1" }])
+    t.check_eq(r_sc.status(), 200, "before_all short-circuit -> 200")
+    sc_rec = r_sc.json_record() else _ { panic("sc") }
+    t.check(dig_bool(sc_rec, "short") ?? false, "short-circuit payload returned")
+
+    // on_error replacing 404 with 409
+    r_rw = c.get("/articles/missing-id", headers: [http.Header { name: "X-API-Key", value: "rw-1" }, http.Header { name: "X-Rewrite-Err", value: "1" }])
+    t.check_eq(r_rw.status(), 409, "on_error rewrote 404 -> 409")
+
+    // Custom key_fn rate limiting (2 allowed, 3rd -> 429 with Retry-After)
+    rl_h = [http.Header { name: "X-API-Key", value: "bucket-a" }]
+    t.check_eq(c.get("/articles", headers: rl_h).status(), 200, "key_fn rl 1/2")
+    t.check_eq(c.get("/articles", headers: rl_h).status(), 200, "key_fn rl 2/2")
+    r_429 = c.get("/articles", headers: rl_h)
+    t.check_eq(r_429.status(), 429, "key_fn rl 3/2 -> 429")
+    t.check_eq(r_429.header("X-RateLimit-Remaining") ?? "", "0", "429 sets X-RateLimit-Remaining: 0")
+
+    // ServiceError HTTP status mapping: 403, 409, 500, 503
+    t.check_eq(c.get("/err/403", headers: [http.Header { name: "X-API-Key", value: "e1" }]).status(), 403, "403 mapped")
+    t.check_eq(c.get("/err/409", headers: [http.Header { name: "X-API-Key", value: "e2" }]).status(), 409, "409 mapped")
+    t.check_eq(c.get("/err/500", headers: [http.Header { name: "X-API-Key", value: "e3" }]).status(), 500, "500 mapped")
+    t.check_eq(c.get("/err/503", headers: [http.Header { name: "X-API-Key", value: "e4" }]).status(), 503, "503 mapped")
+    nil
+  })
+
+  t.finish()
+}
