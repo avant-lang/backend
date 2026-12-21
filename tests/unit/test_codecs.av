@@ -1,0 +1,161 @@
+import alumna { AnyData, CodecError, Record, dig_str }
+import alumna.json_codec
+import alumna.msgpack
+import std.testing
+import std.time
+
+fn bs(xs: Array(Int)): Bytes {
+  b = Buf.new(xs.size)
+  for x in xs {
+    b.push_byte(x)
+  }
+  b.to_bytes()
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("json_codec.av: full roundtrip, all types, and all error paths", () {
+    t.check_eq((CodecError { msg: "c" }).message(), "c", "CodecError message")
+    t0 = time.from_unix(1700000000)
+    rec: Record = [
+      "n": nil,
+      "bt": true,
+      "bf": false,
+      "i": 42,
+      "f": 1.5,
+      "s": "hi",
+      "t": t0,
+      "bs": "ab".bytes,
+      "arr": [1, "x", nil],
+      "sub": ["k": "v"],
+    ]
+    js = json_codec.encode_record(rec) else _ { panic("enc") }
+    t.check(js.contains("\"bt\":true") && js.contains("\"bf\":false") && js.contains("[97,98]"), "json_codec encodes all types")
+    dec = json_codec.decode_record(js) else _ { panic("dec") }
+    t.check(dec.has("sub") && dec.has("arr"), "json_codec decodes record")
+
+    // encode_records & decode_records
+    rs_js = json_codec.encode_records([["a": 1], ["b": 2]]) else _ { panic("enc rs") }
+    t.check_eq(rs_js, "[{\"a\":1},{\"b\":2}]", "encode_records")
+    rs_dec = json_codec.decode_records(rs_js) else _ { panic("dec rs") }
+    t.check_eq(rs_dec.size, 2, "decode_records count")
+
+    // Error paths: NaN, malformed JSON, non-object decode_record, non-array/non-object decode_records
+    nan_v = 0.0 / 0.0
+    t.check(switch json_codec.encode_any(nan_v) { case CodecError { true } else { false } }, "json rejects NaN")
+    t.check(switch json_codec.decode_any("{bad") { case CodecError { true } else { false } }, "json decode_any malformed")
+    t.check(switch json_codec.decode_record("{bad") { case CodecError { true } else { false } }, "json decode_record malformed")
+    t.check(switch json_codec.decode_record("[1,2]") { case CodecError { true } else { false } }, "json decode_record non-object")
+    t.check(switch json_codec.decode_records("{bad") { case CodecError { true } else { false } }, "json decode_records malformed")
+    t.check(switch json_codec.decode_records("{}") { case CodecError { true } else { false } }, "json decode_records non-array")
+    t.check(switch json_codec.decode_records("[1]") { case CodecError { true } else { false } }, "json decode_records non-object element")
+    nil
+  })
+
+  t.test("msgpack.av: all types, write_mp, encode_records, limits, depth, apply_patch_record", () {
+    t0 = time.from_unix(1700000000)
+    rec: Record = [
+      "n": nil,
+      "b": true,
+      "i": -7,
+      "u": 200,
+      "f": 3.25,
+      "s": "hello",
+      "t": t0,
+      "bs": "xy".bytes,
+      "arr": [1, "a"],
+      "sub": ["k": 9],
+    ]
+    buf = Buf.new(64)
+    msgpack.write_mp(buf, rec) else _ { panic("write_mp") }
+    t.check(buf.size > 0, "write_mp wrote bytes")
+
+    enc = msgpack.encode_any(rec) else _ { panic("enc any") }
+    dec = msgpack.decode_record(enc) else _ { panic("dec rec") }
+    t.check(dec.has("sub") && dec.has("bs"), "msgpack roundtrip all types")
+
+    enc_rs = msgpack.encode_records([["a": 1], ["b": 2]]) else _ { panic("enc rs") }
+    dec_rs = msgpack.decode_any(enc_rs) else _ { panic("dec rs") }
+    t.check(switch dec_rs { case a: Array(AnyData) { a.size == 2 } else { false } }, "encode_records roundtrip")
+
+    // Non-finite encode error
+    nan_v = 0.0 / 0.0
+    t.check(switch msgpack.encode_any(nan_v) { case CodecError { true } else { false } }, "mp encode rejects NaN")
+
+    // Non-finite decode error (float64 NaN wire bytes: 0xcb + IEEE NaN)
+    nb = Buf.new(16)
+    nb.push_byte(0xcb)
+    nb.push_byte(0x7f)
+    nb.push_byte(0xf8)
+    for _i in 0..6 {
+      _ = _i
+      nb.push_byte(0)
+    }
+    t.check(switch msgpack.decode_any(nb.to_bytes()) { case CodecError { true } else { false } }, "mp decode rejects NaN")
+
+    // Empty / EOF / invalid tag / non-map decode_record / trailing bytes
+    t.check(switch msgpack.decode_any("".bytes) { case CodecError { true } else { false } }, "mp empty EOF")
+    t.check(switch msgpack.decode_any(bs([0xc1])) { case CodecError { true } else { false } }, "mp invalid tag 0xc1")
+    t.check(switch msgpack.decode_record(bs([0x90])) { case CodecError { true } else { false } }, "mp decode_record non-map")
+    tb = Buf.new(enc.size + 1)
+    tb.push_bytes(enc)
+    tb.push_byte(0)
+    t.check(switch msgpack.decode_any(tb.to_bytes()) { case CodecError { true } else { false } }, "mp trailing bytes rejected")
+
+    // Oversized array header (> 65536) and oversized map header (> 65536)
+    big_arr = Buf.new(8)
+    big_arr.push_byte(0xdd)
+    big_arr.push_byte(0)
+    big_arr.push_byte(1)
+    big_arr.push_byte(0)
+    big_arr.push_byte(1)
+    t.check(switch msgpack.decode_any(big_arr.to_bytes()) { case CodecError { true } else { false } }, "mp oversized array rejected")
+    big_map = Buf.new(8)
+    big_map.push_byte(0xdf)
+    big_map.push_byte(0)
+    big_map.push_byte(1)
+    big_map.push_byte(0)
+    big_map.push_byte(1)
+    t.check(switch msgpack.decode_any(big_map.to_bytes()) { case CodecError { true } else { false } }, "mp oversized map rejected")
+
+    // Nesting depth > 64 rejected
+    deep = Buf.new(80)
+    for _i in 0..70 {
+      _ = _i
+      deep.push_byte(0x91)
+    }
+    deep.push_byte(0)
+    t.check(switch msgpack.decode_any(deep.to_bytes()) { case CodecError { true } else { false } }, "mp depth > 64 rejected")
+
+    // Truncated string / bin / int / map key errors
+    t.check(switch msgpack.decode_any(bs([0xa5, 65])) { case CodecError { true } else { false } }, "mp truncated str")
+    t.check(switch msgpack.decode_any(bs([0xc4, 5, 1])) { case CodecError { true } else { false } }, "mp truncated bin")
+    t.check(switch msgpack.decode_any(bs([0xd3, 1])) { case CodecError { true } else { false } }, "mp truncated int64")
+    t.check(switch msgpack.decode_any(bs([0xcf, 1])) { case CodecError { true } else { false } }, "mp truncated uint64")
+    t.check(switch msgpack.decode_any(bs([0xdc, 0])) { case CodecError { true } else { false } }, "mp truncated array16")
+    t.check(switch msgpack.decode_any(bs([0xde, 0])) { case CodecError { true } else { false } }, "mp truncated map16")
+    t.check(switch msgpack.decode_any(bs([0xcb, 0, 1])) { case CodecError { true } else { false } }, "mp truncated f64")
+    t.check(switch msgpack.decode_any(bs([0x81, 0x01, 0x02])) { case CodecError { true } else { false } }, "mp non-string map key")
+
+    // apply_patch_record: $unset, non-hash $unset, id ignored, trailing bytes, oversized map, non-map
+    target: Record = ["id": "1", "a": "old", "b": "drop"]
+    p1 = msgpack.encode_record(["id": "99", "a": "new", "$unset": ["b": true, "id": true]]) else _ { panic("p1") }
+    msgpack.apply_patch_record(target, p1) else _ { panic("apply p1") }
+    t.check((dig_str(target, "id") ?? "") == "1" && (dig_str(target, "a") ?? "") == "new" && !target.has("b"), "apply_patch_record updates a, unsets b, preserves id")
+
+    p_nonhash = msgpack.encode_record(["$unset": "not-a-map"]) else _ { panic("p_nonhash") }
+    msgpack.apply_patch_record(target, p_nonhash) else _ { panic("apply nonhash") }
+
+    pb = Buf.new(p1.size + 1)
+    pb.push_bytes(p1)
+    pb.push_byte(0)
+    t.check(switch msgpack.apply_patch_record(target, pb.to_bytes()) { case CodecError { true } else { false } }, "apply_patch_record rejects trailing bytes")
+    t.check(switch msgpack.apply_patch_record(target, big_map.to_bytes()) { case CodecError { true } else { false } }, "apply_patch_record rejects oversized map")
+    t.check(switch msgpack.apply_patch_record(target, bs([0x90])) { case CodecError { true } else { false } }, "apply_patch_record rejects non-map")
+    t.check(switch msgpack.apply_patch_record(target, bs([0x81, 0x01, 0x02])) { case CodecError { true } else { false } }, "apply_patch_record rejects non-str key")
+    nil
+  })
+
+  t.finish()
+}

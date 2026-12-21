@@ -116,13 +116,9 @@ struct StoredMail {
   pub reply_to: String?
 }
 
-fn thaw_mail(sm: StoredMail): Mail? {
+fn thaw_mail(sm: StoredMail): Mail {
   recips = sm.to_joined.split("\n")
-  if m = Mail.build(sm.from, recips, sm.subject, sm.text, html: sm.html, reply_to: sm.reply_to) {
-    return m
-  } else _ {
-    return nil
-  }
+  Mail.new(sm.from, recips, sm.subject, sm.text, sm.html, sm.reply_to)
 }
 
 class MailerState {

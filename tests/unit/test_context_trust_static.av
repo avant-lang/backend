@@ -1,0 +1,350 @@
+import alumna {
+  Context,
+  Cookie,
+  HeadersView,
+  HttpOverrides,
+  Method,
+  ParamsView,
+  Provider,
+  Record,
+  Result,
+  SameSite,
+  ServiceError,
+  StaticMount,
+  TrustMode,
+  ascii_lower,
+  mime_type_for,
+  parse_cidr,
+  parse_ip,
+  resolve_remote_ip,
+}
+import alumna.trust { parse_ipv4, parse_ipv6 }
+import std.fs
+import std.http
+import std.testing
+import std.time
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("context.av: enums, Cookie, HttpOverrides, HeadersView, ParamsView, Result, Context", () {
+    t.check_eq(Provider.rest.to_s(), "rest", "Provider.rest")
+    t.check_eq(Provider.local.to_s(), "local", "Provider.local")
+    t.check_eq(Provider.websocket.to_s(), "websocket", "Provider.websocket")
+    t.check_eq(Provider.internal.to_s(), "internal", "Provider.internal")
+
+    t.check_eq(SameSite.lax.to_s(), "Lax", "SameSite.lax")
+    t.check_eq(SameSite.strict.to_s(), "Strict", "SameSite.strict")
+    t.check_eq(SameSite.none.to_s(), "None", "SameSite.none")
+
+    ck = Cookie { name: "sid", value: "abc", max_age: 60, path: "/api", domain: "example.com", http_only: true, secure: true, same_site: :strict }
+    hdr = ck.to_set_cookie_header()
+    t.check(hdr.contains("sid=abc") && hdr.contains("Max-Age=60") && hdr.contains("Path=/api") && hdr.contains("Domain=example.com") && hdr.contains("HttpOnly") && hdr.contains("Secure") && hdr.contains("SameSite=Strict"), "Cookie full header")
+    ck2 = Cookie { name: "s", value: "v", path: "", domain: "", http_only: false, secure: false, same_site: :none }
+    t.check(ck2.to_set_cookie_header() == "s=v; SameSite=None", "Cookie minimal header")
+
+    ov = HttpOverrides.new()
+    ov.set_header("X-A", "1")
+    ov.set_header("X-B", "2")
+    ov.add_cookie(ck)
+    ov.add_cookie(ck2)
+    t.check(if m = ov.headers_opt() { m.size == 2 } else { false }, "HttpOverrides headers")
+    t.check(if cs = ov.cookies_opt() { cs.size == 2 } else { false }, "HttpOverrides cookies")
+
+    t.check_eq(ascii_lower("already"), "already", "ascii_lower fast path")
+    t.check_eq(ascii_lower("AbC-123"), "abc-123", "ascii_lower converts uppercase")
+
+    // HeadersView from raw hash, overlay, and multi-value http.Headers (cookie + non-cookie)
+    raw_h = Hash(String, String).new()
+    raw_h["X-Custom"] = "val"
+    hv = HeadersView.new(raw_h)
+    t.check_eq(hv.get("x-custom") ?? "", "val", "HeadersView base get")
+    hv.set("X-Ov", "o1")
+    hv.set("X-Ov", "o2")
+    t.check_eq(hv.get("x-ov") ?? "", "o2", "HeadersView overlay get")
+    t.check(hv.to_record().has("x-custom") && hv.to_record().has("x-ov"), "HeadersView to_record")
+    snap = hv.clone_snapshot()
+    t.check_eq(snap.get("x-ov") ?? "", "o2", "HeadersView clone_snapshot")
+
+    req = http.Request.build(
+      "GET",
+      "/x",
+      headers: [
+        http.Header { name: "Cookie", value: "a=1" },
+        http.Header { name: "Cookie", value: "b=2" },
+        http.Header { name: "Cookie", value: "c=3" },
+        http.Header { name: "X-Multi", value: "m1" },
+        http.Header { name: "X-Multi", value: "m2" },
+        http.Header { name: "X-Multi", value: "m3" },
+      ]
+    )
+    hv_http = HeadersView.from_http(req.headers())
+    t.check_eq(hv_http.get("cookie") ?? "", "a=1; b=2; c=3", "HeadersView joins 3 Cookie headers with '; '")
+    t.check_eq(hv_http.get("x-multi") ?? "", "m1, m2, m3", "HeadersView joins 3 non-Cookie headers with ', '")
+    t.check(if _ = hv_http.get("x-missing") { false } else { true }, "HeadersView missing from http")
+    t.check(if _ = hv_http.get("x-abcde") { false } else { true }, "HeadersView same-len mismatch from http")
+    t.check(hv_http.to_record().has("cookie") && (if _ = hv_http.clone_snapshot().get("x-multi") { true } else { false }), "HeadersView from_http to_record & clone_snapshot")
+
+    // ParamsView
+    ph = Hash(String, String).new()
+    ph["a"] = "1"
+    ph["keep"] = "k"
+    pv = ParamsView.from_hash(ph)
+    t.check_eq(pv.get("a") ?? "", "1", "ParamsView from_hash get")
+    t.check(if _ = pv.get("missing") { false } else { true }, "ParamsView missing")
+    pv.set("a", "2")
+    pv.set("b", "3")
+    t.check_eq(pv.get("a") ?? "", "2", "ParamsView overlay")
+    t.check_eq(pv.entries().size, 3, "ParamsView entries with overlay and base")
+    t.check_eq(ParamsView.empty().entries().size, 0, "ParamsView empty entries")
+
+    // Result ADT
+    r_none = Result.none
+    t.check(if _ = r_none.record() { false } else { true }, "Result.none record nil")
+    t.check(if _ = r_none.records() { false } else { true }, "Result.none records nil")
+    r_one = Result.one(["k": 1])
+    t.check(if _ = r_one.record() { true } else { false }, "Result.one record some")
+    t.check(if _ = r_one.records() { false } else { true }, "Result.one records nil")
+    r_many = Result.many([["k": 1]])
+    t.check(if _ = r_many.records() { true } else { false }, "Result.many records some")
+    t.check(if _ = r_many.record() { false } else { true }, "Result.many record nil")
+
+    // Context helpers, query caching, and ctx.call without dispatcher / with dispatcher
+    t0 = time.from_unix(1700000000)
+    ctx = Context.new(
+      "/items",
+      :create,
+      params: pv,
+      headers: hv,
+      data: ["s": "hi", "i": 5, "f": 1.5, "b": true, "t": t0, "bs": "z".bytes, "r": ["x": 1], "a": [1]]
+    )
+    ctx.set_phase(:after)
+    ctx.set_result(r_one)
+    ctx.set_record(["x": 1])
+    ctx.set_records([["x": 1]])
+    q1 = ctx.query()
+    q2 = ctx.query()
+    t.check_eq(q1.filters.size, q2.filters.size, "Context.query caches parsed Query")
+    t.check_eq(ctx.data_str("s") ?? "", "hi", "data_str")
+    t.check_eq(ctx.data_int("i") ?? 0, 5, "data_int")
+    t.check((ctx.data_float("f") ?? 0.0) == 1.5, "data_float")
+    t.check(ctx.data_bool("b") ?? false, "data_bool")
+    t.check(if _ = ctx.data_time("t") { true } else { false }, "data_time")
+    t.check(if _ = ctx.data_bytes("bs") { true } else { false }, "data_bytes")
+    t.check(if _ = ctx.data_record("r") { true } else { false }, "data_record")
+    t.check(if _ = ctx.data_array("a") { true } else { false }, "data_array")
+
+    ctx.store["s"] = "sv"
+    ctx.store["i"] = 9
+    ctx.store["f"] = 2.5
+    ctx.store["b"] = true
+    ctx.store["r"] = ["k": 1]
+    ctx.store["nilv"] = nil
+    t.check_eq(ctx.store_str("s") ?? "", "sv", "store_str")
+    t.check_eq(ctx.store_int("i") ?? 0, 9, "store_int")
+    t.check((ctx.store_float("f") ?? 0.0) == 2.5, "store_float")
+    t.check(ctx.store_bool("b") ?? false, "store_bool")
+    t.check(if _ = ctx.store_record("r") { true } else { false }, "store_record")
+
+    // ctx.call without dispatcher returns 500
+    t.check(switch ctx.call("/other", :find) { case e: ServiceError { e.status == 500 } else { false } }, "ctx.call without dispatcher")
+
+    // ctx.call with dispatcher copies store + extra_store (including nil values)
+    ctx_disp = Context.new(
+      "/items",
+      :create,
+      dispatcher: (p: String, m: Method, d: Record, pv2: ParamsView, hv2: HeadersView, rid: String?, st: Record): Result | ServiceError {
+        _ = p
+        _ = m
+        _ = d
+        _ = pv2
+        _ = hv2
+        _ = rid
+        Result.one(st)
+      }
+    )
+    ctx_disp.store["a"] = "1"
+    ctx_disp.store["n"] = nil
+    call_res = ctx_disp.call("/x", :find, extra_store: ["b": "2", "en": nil])
+    t.check(switch call_res { case res: Result { switch res { case one (r) { r.has("a") && r.has("b") } else { false } } } else { false } }, "ctx.call with dispatcher merges store and extra_store")
+    nil
+  })
+
+  t.test("trust.av: IPv4/IPv6 parsing, CIDR containment, Forwarded/XFF/X-Real-IP edges", () {
+    // IPv4/IPv6 parse edge cases
+    t.check(if _ = parse_ipv4("10.0.0.1") { true } else { false }, "valid ipv4")
+    t.check(if _ = parse_ipv4("10.0.1") { false } else { true }, "short ipv4")
+    t.check(if _ = parse_ipv4("01.0.0.1") { false } else { true }, "leading zero ipv4")
+    t.check(if _ = parse_ipv4("256.0.0.1") { false } else { true }, "overflow ipv4")
+    t.check(if _ = parse_ipv4("10.a.0.1") { false } else { true }, "non-digit ipv4")
+    t.check(if _ = parse_ipv4("") { false } else { true }, "empty ipv4")
+    t.check(if _ = parse_ipv4("10..0.1") { false } else { true }, "empty octet ipv4")
+
+    t.check(if _ = parse_ipv6("2001:0DB8:0000:0000:0000:ff00:0042:8329") { true } else { false }, "full ipv6 with uppercase hex")
+    t.check(if _ = parse_ipv6("::1") { true } else { false }, "compressed ::1")
+    t.check(if _ = parse_ipv6("fe80::") { true } else { false }, "trailing :: ipv6")
+    t.check(if _ = parse_ipv6("2001:db8::1:2") { true } else { false }, "middle :: ipv6")
+    t.check(if _ = parse_ipv6("not-v6") { false } else { true }, "no colon ipv6")
+    t.check(if _ = parse_ipv6("2001::db8::1") { false } else { true }, "double :: ipv6")
+    t.check(if _ = parse_ipv6("1:2:3:4:5:6:7::8") { false } else { true }, "too many groups with ::")
+    t.check(if _ = parse_ipv6("1:2:3") { false } else { true }, "too few groups ipv6")
+    t.check(if _ = parse_ipv6("1:2:3:4:5:6:7:zzzz") { false } else { true }, "non-hex group ipv6")
+    t.check(if _ = parse_ipv6("1:2:3:4:5:6:7:12345") { false } else { true }, "5-char group ipv6")
+
+    // CIDR containment: v4 /0, /8, /32; v6 /0, /32, /96, /128; v4 vs v6 mismatch
+    c_v4_0 = parse_cidr("0.0.0.0/0") ?? panic("v4/0")
+    c_v4_bare = parse_cidr("10.0.0.1") ?? panic("v4 bare")
+    c_v6_0 = parse_cidr("::/0") ?? panic("v6/0")
+    c_v6_32 = parse_cidr("2001:db8::/32") ?? panic("v6/32")
+    c_v6_96 = parse_cidr("2001:db8::/96") ?? panic("v6/96")
+    c_v6_bare = parse_cidr("::1") ?? panic("v6 bare")
+    ip4 = parse_ip("10.0.0.1") ?? panic("ip4")
+    ip6 = parse_ip("2001:db8::1") ?? panic("ip6")
+    ip6_diff = parse_ip("2001:db9::1") ?? panic("ip6_diff")
+    t.check(c_v4_0.contains(ip4) && c_v4_bare.contains(ip4), "v4 CIDR contains")
+    t.check(!c_v4_0.contains(ip6) && !c_v6_0.contains(ip4), "v4/v6 mismatch")
+    t.check(c_v6_0.contains(ip6) && c_v6_32.contains(ip6) && c_v6_96.contains(ip6) && !c_v6_96.contains(ip6_diff) && c_v6_bare.contains(parse_ip("::1") ?? ip6), "v6 CIDR contains")
+    t.check(if _ = parse_cidr("bad") { false } else { true }, "bad bare cidr")
+    t.check(if _ = parse_cidr("10.0.0.1/33") { false } else { true }, "bad v4 prefix")
+    t.check(if _ = parse_cidr("::1/129") { false } else { true }, "bad v6 prefix")
+
+    // resolve_remote_ip across :none, :all, :list, Forwarded (quoted, [v6]:port, bad port, >2048, empty), XFF (>2048 no comma, bad hop), X-Real-IP
+    h_empty = HeadersView.empty()
+    t.check_eq(resolve_remote_ip("", h_empty, :none, []), "-", "empty peer -> -")
+    t.check_eq(resolve_remote_ip("1.2.3.4", h_empty, :all, []), "1.2.3.4", ":all with no headers -> peer")
+
+    h_xri = HeadersView.empty()
+    h_xri.set("x-real-ip", "5.6.7.8:443")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xri, :all, []), "5.6.7.8", "X-Real-IP strips :port")
+
+    h_xri_bad = HeadersView.empty()
+    h_xri_bad.set("x-real-ip", "5.6.7.8:0")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xri_bad, :all, []), "10.0.0.1", "X-Real-IP port 0 rejected")
+
+    h_fwd = HeadersView.empty()
+    h_fwd.set("forwarded", "proto=https, for=\"[2001:db8::1]:443\", for=\"[2001:db8::2]:bad\", for=\"[2001:db8::3]junk\", for=\"[unclosed")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd, :all, []), "2001:db8::1", "Forwarded parses [v6]:port and skips bad entries")
+
+    // Overlong >2048 Forwarded without comma returns peer without falling through
+    big_nocomma = Buf.new(2100)
+    for _i in 0..2100 {
+      _ = _i
+      big_nocomma.push_byte(97)
+    }
+    h_fwd_big = HeadersView.empty()
+    h_fwd_big.set("forwarded", big_nocomma.to_s())
+    h_fwd_big.set("x-real-ip", "9.9.9.9")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd_big, :all, []), "10.0.0.1", "overlong Forwarded no-comma does not fall through")
+
+    h_fwd_big2 = HeadersView.empty()
+    h_fwd_big2.set("forwarded", "${big_nocomma.to_s()}, for=8.8.8.8")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd_big2, :all, []), "8.8.8.8", "overlong Forwarded with comma keeps tail")
+
+    h_xff_big = HeadersView.empty()
+    h_xff_big.set("x-forwarded-for", big_nocomma.to_s())
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_big, :all, []), "10.0.0.1", "overlong XFF no-comma returns peer")
+    h_xff_big2 = HeadersView.empty()
+    h_xff_big2.set("x-forwarded-for", "${big_nocomma.to_s()}, 7.7.7.7")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_big2, :all, []), "7.7.7.7", "overlong XFF with comma keeps tail")
+
+    // Empty XFF, invalid-only XFF in :all, untrusted peer & untrusted hop in :list
+    h_xff_emp = HeadersView.empty()
+    h_xff_emp.set("x-forwarded-for", "")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_emp, :all, []), "10.0.0.1", "empty XFF returns peer")
+    h_xff_inv = HeadersView.empty()
+    h_xff_inv.set("x-forwarded-for", "not-an-ip")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_inv, :all, []), "10.0.0.1", "invalid XFF in :all returns peer")
+    h_xff_mix = HeadersView.empty()
+    h_xff_mix.set("x-forwarded-for", "203.0.113.5, 10.0.0.3")
+    c_10 = parse_cidr("10.0.0.0/8") ?? c_v4_0
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_mix, :list, [c_10]), "203.0.113.5", "untrusted hop returned in :list")
+    t.check_eq(resolve_remote_ip("198.51.100.1", h_xff_mix, :list, [c_10]), "198.51.100.1", "untrusted peer ignores XFF in :list")
+
+    // All hops trusted in :list mode -> returns leftmost hop; empty hop stops walk
+    h_xff_all = HeadersView.empty()
+    h_xff_all.set("x-forwarded-for", "10.0.0.2, 10.0.0.3")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_all, :list, [parse_cidr("10.0.0.0/8") ?? c_v4_0]), "10.0.0.2", "all hops trusted returns leftmost")
+    h_xff_badhop = HeadersView.empty()
+    h_xff_badhop.set("x-forwarded-for", "not-an-ip, 10.0.0.3")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xff_badhop, :list, [parse_cidr("10.0.0.0/8") ?? c_v4_0]), "10.0.0.3", "bad hop stops walk")
+    nil
+  })
+
+  t.test("static.av: all MIME types, prefix/dir normalization, qvalue edges, cache eviction", () {
+    t.check_eq(mime_type_for("a.html"), "text/html; charset=utf-8", "mime html")
+    t.check_eq(mime_type_for("a.htm"), "text/html; charset=utf-8", "mime htm")
+    t.check_eq(mime_type_for("a.css"), "text/css", "mime css")
+    t.check_eq(mime_type_for("a.mjs"), "application/javascript", "mime mjs")
+    t.check_eq(mime_type_for("a.json"), "application/json", "mime json")
+    t.check_eq(mime_type_for("a.svg"), "image/svg+xml", "mime svg")
+    t.check_eq(mime_type_for("a.png"), "image/png", "mime png")
+    t.check_eq(mime_type_for("a.jpeg"), "image/jpeg", "mime jpeg")
+    t.check_eq(mime_type_for("a.webp"), "image/webp", "mime webp")
+    t.check_eq(mime_type_for("a.gif"), "image/gif", "mime gif")
+    t.check_eq(mime_type_for("a.ico"), "image/x-icon", "mime ico")
+    t.check_eq(mime_type_for("a.woff2"), "font/woff2", "mime woff2")
+    t.check_eq(mime_type_for("a.woff"), "font/woff", "mime woff")
+    t.check_eq(mime_type_for("a.txt"), "text/plain; charset=utf-8", "mime txt")
+    t.check_eq(mime_type_for("a.xml"), "application/xml", "mime xml")
+    t.check_eq(mime_type_for("a.wasm"), "application/wasm", "mime wasm")
+    t.check_eq(mime_type_for("a.bin"), "application/octet-stream", "mime default")
+
+    sdir = "/tmp/alumna_unit_static_cov"
+    _ = fs.remove_dir_all(sdir)
+    _ = fs.make_dir("${sdir}/sub")
+    _ = fs.write("${sdir}/a.txt", "aaa")
+    _ = fs.write("${sdir}/b.txt", "bbb")
+    _ = fs.write_bytes("${sdir}/a.txt.gz", "gz-a".bytes)
+
+    // Normalize prefix without leading '/' and root_dir with trailing '/', max_entries: 1 triggers eviction
+    sm = StaticMount.new("assets/", "${sdir}/", precompressed: true, max_entries: 1)
+    t.check_eq(sm.prefix, "/assets", "prefix normalized")
+    t.check_eq(sm.root_dir, sdir, "root_dir normalized")
+
+    // Non-GET/HEAD returns nil; non-matching prefix returns nil; directory returns nil
+    t.check(if _ = sm.handle(http.Request.build("POST", "/assets/a.txt")) { false } else { true }, "POST returns nil")
+    t.check(if _ = sm.handle(http.Request.build("GET", "/other/a.txt")) { false } else { true }, "other prefix returns nil")
+    t.check(if _ = sm.handle(http.Request.build("GET", "/assets/sub")) { false } else { true }, "directory returns nil")
+
+    // Cache hit + eviction when max_entries == 1
+    r1 = sm.handle(http.Request.build("GET", "/assets/a.txt")) ?? panic("r1")
+    t.check_eq(r1.status, 200, "serve a.txt")
+    r1_hit = sm.handle(http.Request.build("GET", "/assets/a.txt")) ?? panic("r1_hit")
+    t.check_eq(r1_hit.status, 200, "cache hit a.txt")
+    r2 = sm.handle(http.Request.build("GET", "/assets/b.txt")) ?? panic("r2")
+    t.check_eq(r2.status, 200, "evict and serve b.txt")
+
+    // Accept-Encoding qvalue edges: uppercase GZIP, non-gzip br, Q=0.00, q=0.5, q=0.0.0 (malformed), q= (empty), q=abc, leading OWS
+    r_q00 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "br, \t GZIP ; Q=0.00 " }])) ?? panic("q00")
+    t.check(if _ = r_q00.headers().get("Content-Encoding") { false } else { true }, "Q=0.00 rejected")
+    r_q05 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0.5" }])) ?? panic("q05")
+    t.check_eq(r_q05.headers().get("Content-Encoding") ?? "", "gzip", "q=0.5 accepted")
+    r_qbad = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0.0.0" }])) ?? panic("qbad")
+    t.check_eq(r_qbad.headers().get("Content-Encoding") ?? "", "gzip", "malformed q=0.0.0 not treated as zero")
+    r_qemp = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=" }])) ?? panic("qemp")
+    t.check_eq(r_qemp.headers().get("Content-Encoding") ?? "", "gzip", "empty q= not treated as zero")
+    r_qabc = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=abc" }])) ?? panic("qabc")
+    t.check_eq(r_qabc.headers().get("Content-Encoding") ?? "", "gzip", "non-numeric q=abc not treated as zero")
+
+    // Prefix edges, missing file, root mount, and unsafe rel paths (backslash, //, /./, /../)
+    t.check(if _ = sm.handle(http.Request.build("GET", "/assets_other/a.txt")) { false } else { true }, "prefix without slash returns nil")
+    t.check(if _ = sm.handle(http.Request.build("GET", "/assets/")) { false } else { true }, "trailing slash returns nil")
+    t.check(if _ = sm.handle(http.Request.build("GET", "/assets/missing.txt")) { false } else { true }, "missing file returns nil")
+    r_bs = sm.handle(http.Request.build("GET", "/assets/a\\b.txt")) ?? panic("bs")
+    t.check_eq(r_bs.status, 403, "backslash rejected 403")
+    r_ds = sm.handle(http.Request.build("GET", "/assets/a//b.txt")) ?? panic("ds")
+    t.check_eq(r_ds.status, 403, "double slash rejected 403")
+    r_dot = sm.handle(http.Request.build("GET", "/assets/./a.txt")) ?? panic("dot")
+    t.check_eq(r_dot.status, 403, "dot segment rejected 403")
+    r_dotdot = sm.handle(http.Request.build("GET", "/assets/../a.txt")) ?? panic("dotdot")
+    t.check_eq(r_dotdot.status, 403, "dotdot segment rejected 403")
+
+    sm_root = StaticMount.new("/", sdir)
+    t.check(if r = sm_root.handle(http.Request.build("GET", "/a.txt")) { r.status == 200 } else { false }, "root StaticMount serves /a.txt")
+
+    _ = fs.remove_dir_all(sdir)
+    nil
+  })
+
+  t.finish()
+}

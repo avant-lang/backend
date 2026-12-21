@@ -1,0 +1,216 @@
+import alumna {
+  App,
+  AppClient,
+  Cache,
+  Connections,
+  Context,
+  Mail,
+  MemoryMailer,
+  Record,
+  Schema,
+  ServiceConfig,
+  ServiceError,
+  Session,
+  SocketClient,
+  dig_str,
+  jwt_encode,
+}
+import std.http
+import std.sync
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("Auth E2E: JWT + Sessions + CORS + Logger + RateLimit + Cache + Mailer", () {
+    secret = "api-test-secret"
+    sessions = Session.new(secure: false)
+    cache_store = Cache.memory()
+    mailer = MemoryMailer.new()
+    log_lines = sync.Mutex(Array(String)).new([])
+    sc = Schema.new().str("title", min_length: 1)
+
+    app = App.new()
+      .cors(origins: ["https://web.example"], credentials: true)
+      .logger((line: String) { log_lines.with (a) { a.push(line) } })
+      .rate_limit(50, window: time.Duration.seconds(60))
+      .trust_proxies(:list, ["127.0.0.0/8", "::1/128"])
+      .memory("/posts", schema: sc, setup: (s: ServiceConfig) {
+        _ = s.jwt(secret, iss: "alumna", aud: "api", on: :write)
+          .cache(cache_store, ttl: time.Duration.seconds(30))
+          .after_commit((ctx: Context): ServiceError? {
+            if ctx.method == :create {
+              if m = Mail.build("noreply@example.com", "admin@example.com", "New post", ctx.data_str("title") ?? "") {
+                _ = mailer.send(m)
+              } else _ { }
+            }
+            nil
+          }, on: :create)
+      })
+      .action("/login", on: :create, handler: (ctx: Context): Record | ServiceError {
+        u = ctx.data_str("user") ?? return ServiceError.bad_request("missing user")
+        sid = sessions.start(ctx, ["user": u])?
+        ["sid": sid]
+      })
+      .action("/rotate", on: :create, handler: (ctx: Context): Record | ServiceError {
+        sid = sessions.rotate(ctx, ["user": "rotated"])?
+        ["sid": sid]
+      })
+      .action("/logout", on: :create, handler: (ctx: Context): Record | ServiceError {
+        sessions.stop(ctx)?
+        ["ok": true]
+      })
+      .memory("/private", setup: (s: ServiceConfig) {
+        _ = s.session(sessions, required: true)
+      })
+
+    c = AppClient.from_app(app) else _ { panic("from_app") }
+
+    // CORS preflight OPTIONS -> 204 without requiring JWT
+    opt = c.request("OPTIONS", "/posts", headers: [http.Header { name: "Origin", value: "https://web.example" }])
+    t.check_eq(opt.status(), 204, "CORS OPTIONS -> 204")
+    t.check_eq(opt.header("Access-Control-Allow-Origin") ?? "", "https://web.example", "CORS ACAO")
+    t.check_eq(opt.header("Access-Control-Allow-Credentials") ?? "", "true", "CORS credentials")
+
+    // JWT enforcement on write: missing/expired/wrong-aud rejected, valid accepted
+    t.check_eq(c.post("/posts", ["title": "no-jwt"]).status(), 401, "POST /posts without JWT -> 401")
+    now_s = time.now().sec
+    expired_tok = jwt_encode(["sub": "1", "exp": now_s - 60, "iss": "alumna", "aud": "api"], secret) else _ { panic("exp") }
+    t.check_eq(c.post("/posts", ["title": "exp"], headers: [http.Header { name: "Authorization", value: "Bearer ${expired_tok}" }]).status(), 401, "expired JWT -> 401")
+    good_tok = jwt_encode(["sub": "1", "exp": now_s + 300, "iss": "alumna", "aud": "api"], secret) else _ { panic("good") }
+    auth_h = [http.Header { name: "Authorization", value: "Bearer ${good_tok}" }]
+
+    // Create post -> triggers mailer + invalidates cache; GET/FIND cached; update invalidates cache
+    cr = c.post("/posts", ["title": "Hello"], headers: auth_h)
+    t.check_eq(cr.status(), 201, "POST /posts with valid JWT -> 201")
+    t.check_eq(mailer.count(), 1, "after_commit sent notification email")
+    cr_rec = cr.json_record() else _ { panic("cr") }
+    pid = dig_str(cr_rec, "id") ?? ""
+    t.check(if _ = cr.header("X-RateLimit-Limit") { true } else { false }, "rate limit header present")
+
+    t.check_eq(c.get("/posts/${pid}").status(), 200, "GET /posts/:id miss -> 200")
+    t.check_eq(c.get("/posts/${pid}").status(), 200, "GET /posts/:id cache hit -> 200")
+    f1_recs = c.get("/posts").json_records() else _ { panic("find1") }
+    f2_recs = c.get("/posts").json_records() else _ { panic("find2") }
+    t.check_eq(f1_recs.size, 1, "GET /posts find miss")
+    t.check_eq(f2_recs.size, 1, "GET /posts find hit")
+
+    t.check_eq(c.patch("/posts/${pid}", ["title": "Updated"], headers: auth_h).status(), 200, "PATCH /posts/:id invalidates cache")
+    refreshed = c.get("/posts/${pid}").json_record() else _ { panic("refreshed") }
+    t.check_eq(dig_str(refreshed, "title") ?? "", "Updated", "cache invalidated on PATCH")
+
+    // Session cookie E2E: /private 401 -> /login -> /private 200 -> /rotate -> /logout -> /private 401
+    t.check_eq(c.get("/private").status(), 401, "/private without session -> 401")
+    login_r = c.post("/login", ["user": "alice"])
+    t.check_eq(login_r.status(), 201, "/login -> 201")
+    login_rec = login_r.json_record() else _ { panic("login") }
+    sid1 = dig_str(login_rec, "sid") ?? ""
+    t.check((login_r.header("Set-Cookie") ?? "").contains("alumna_sid=${sid1}"), "Set-Cookie issued")
+
+    ck1 = [http.Header { name: "Cookie", value: "alumna_sid=${sid1}" }]
+    t.check_eq(c.get("/private", headers: ck1).status(), 200, "/private with valid session -> 200")
+
+    rot_r = c.post("/rotate", ["ok": true], headers: ck1)
+    rot_rec = rot_r.json_record() else _ { panic("rot") }
+    sid2 = dig_str(rot_rec, "sid") ?? ""
+    t.check(sid2 != sid1, "rotate generated new sid")
+    t.check_eq(c.get("/private", headers: ck1).status(), 401, "old sid invalidated after rotate")
+    ck2 = [http.Header { name: "Cookie", value: "alumna_sid=${sid2}" }]
+    t.check_eq(c.get("/private", headers: ck2).status(), 200, "new sid works on /private")
+
+    out_r = c.post("/logout", ["ok": true], headers: ck2)
+    t.check((out_r.header("Set-Cookie") ?? "").contains("Max-Age=0"), "logout expires cookie")
+    t.check_eq(c.get("/private", headers: ck2).status(), 401, "logged out sid -> 401")
+
+    // Logger recorded all requests
+    t.check(log_lines.with (a): Int { a.size } >= 10, "logger recorded requests")
+
+    // Rate-limit 429 + Trusted proxy Forwarded/XFF/X-Real-IP + on_error over HTTP
+    seen_ip = sync.Mutex(Array(String)).new([])
+    err_seen = sync.AtomicInt.new(0)
+    app_rl = App.new()
+      .trust_proxies(:list, ["10.0.0.0/8", "2001:db8::/32"])
+      .rate_limit(2, window: time.Duration.seconds(60))
+      .on_error((_ctx: Context): ServiceError? {
+        _ = err_seen.fetch_add(1)
+        nil
+      })
+      .action("/ip", on: :find, handler: (ctx: Context): Record | ServiceError {
+        seen_ip.with (a) { a.push(ctx.remote_ip) }
+        ["ip": ctx.remote_ip]
+      })
+    c_rl = AppClient.from_app(app_rl, peer: "10.0.0.1") else _ { panic("c_rl") }
+    t.check_eq(c_rl.get("/ip", headers: [http.Header { name: "X-Forwarded-For", value: "203.0.113.9, 10.0.0.2" }]).status(), 200, "rl 1/2 ok")
+    t.check_eq(c_rl.get("/ip", headers: [http.Header { name: "Forwarded", value: "for=\"[2001:db8::5]\"" }]).status(), 200, "rl 2/2 ok")
+    t.check_eq(c_rl.get("/ip", headers: [http.Header { name: "X-Forwarded-For", value: "203.0.113.9, 10.0.0.2" }]).status(), 200, "rl 2nd ip ok")
+    t.check_eq(c_rl.get("/ip", headers: [http.Header { name: "X-Forwarded-For", value: "203.0.113.9, 10.0.0.2" }]).status(), 429, "rl 3rd hit same ip -> 429")
+    t.check(err_seen.load() >= 1, "on_error fired on 429")
+    t.check(seen_ip.with (a): Bool { a.size >= 2 && a[0] == "203.0.113.9" }, "XFF resolved trusted hop")
+    nil
+  })
+
+  t.test("WebSocket RPC, session store persistence, and real-time topic push", () {
+    conns = Connections.memory()
+    sc = Schema.new().str("body", min_length: 1)
+
+    app = App.new()
+      .connections(conns)
+      .memory("/messages", schema: sc, setup: (s: ServiceConfig) {
+        _ = s.after_commit((ctx: Context): ServiceError? {
+          if ctx.method == :create {
+            _ = conns.send_topic("room:general", ctx.data_str("body") ?? "")
+          }
+          nil
+        }, on: :create)
+      })
+      .action("/subscribe", on: :create, handler: (ctx: Context): Record | ServiceError {
+        if cid = ctx.connection_id {
+          conns.watch(cid, "room:general")
+          ctx.store["subscribed"] = "room:general"
+        }
+        ["subscribed": true]
+      })
+      .action("/whoami", on: :find, handler: (ctx: Context): Record | ServiceError {
+        ["room": ctx.store_str("subscribed") ?? "none"]
+      })
+
+    compiled = app.compile() else _ { panic("compile") }
+    ws1 = SocketClient.open(compiled, ws_id: 1)
+    ws2 = SocketClient.open(compiled, ws_id: 2)
+
+    // ws1 subscribes and persists state in ws session store
+    t.check(switch ws1.call(:create, "/subscribe", id: 1) { case Record { true } else { false } }, "ws1 subscribe")
+    who = ws1.call(:find, "/whoami", id: 2) else _ { panic("whoami") }
+    t.check(who.has("result"), "ws1 session store persisted across frames")
+
+    // ws2 creates a message -> ws1 receives topic push
+    cr = ws2.call(:create, "/messages", id: 3, data: ["body": "hello room"]) else _ { panic("ws create") }
+    t.check(cr.has("result"), "ws2 create succeeded")
+    t.check_eq(ws1.pushed_count(), 1, "ws1 received 1 topic push")
+    t.check_eq(ws1.pop_pushed() ?? "", "hello room", "ws1 push payload matches")
+    t.check_eq(ws2.pushed_count(), 0, "ws2 did not subscribe")
+
+    // Validation error over WS returns 422 with details
+    bad = ws2.call(:create, "/messages", id: 4, data: ["body": ""]) else _ { panic("ws bad") }
+    t.check(bad.has("error"), "ws validation error frame")
+
+    // WS update, patch, remove, and direct send
+    r_upd = ws2.call(:update, "/messages", id: 5, resource_id: "1", data: ["body": "edited"]) else _ { panic("ws upd") }
+    r_pat = ws2.call(:patch, "/messages", id: 6, resource_id: "1", data: ["body": "patched"]) else _ { panic("ws pat") }
+    r_rem = ws2.call(:remove, "/messages", id: 7, resource_id: "1") else _ { panic("ws rem") }
+    t.check(r_upd.has("result"), "ws update")
+    t.check(r_pat.has("result"), "ws patch")
+    t.check(r_rem.has("result"), "ws remove")
+    t.check(conns.send(ws1.connection_id, "direct"), "direct ws push")
+    t.check_eq(ws1.pop_pushed() ?? "", "direct", "ws1 received direct push")
+    conns.unwatch(ws1.connection_id, "room:general")
+
+    ws1.close()
+    ws2.close()
+    compiled.close()
+    nil
+  })
+
+  t.finish()
+}

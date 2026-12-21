@@ -1,0 +1,269 @@
+import alumna {
+  AnyData,
+  BuildError,
+  CustomFormat,
+  FormatKind,
+  Mail,
+  MailError,
+  Mailer,
+  MemoryMailer,
+  Record,
+  ServiceError,
+  StoreError,
+  check_format,
+  clone_any,
+  clone_record,
+  dig,
+  dig_array,
+  dig_bool,
+  dig_bytes,
+  dig_float,
+  dig_int,
+  dig_record,
+  dig_str,
+  dig_time,
+  empty_record,
+  is_email,
+  is_object_id,
+  is_url,
+  is_uuid,
+}
+import alumna.types { normalize_any, normalize_record }
+import std.testing
+import std.time
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("error.av: all ServiceError constructors, StoreError, BuildError", () {
+    e400 = ServiceError.bad_request()
+    t.check_eq(e400.status, 400, "400 default status")
+    t.check_eq(ServiceError.bad_request("bad").message(), "bad", "400 message")
+    t.check_eq(ServiceError.unauthorized().status, 401, "401 status")
+    t.check_eq(ServiceError.forbidden().status, 403, "403 status")
+    t.check_eq(ServiceError.not_found().status, 404, "404 status")
+    t.check_eq(ServiceError.method_not_allowed().status, 405, "405 status")
+    t.check_eq(ServiceError.conflict().status, 409, "409 status")
+    t.check_eq(ServiceError.payload_too_large().status, 413, "413 status")
+    t.check_eq(ServiceError.unprocessable().status, 422, "422 status")
+    t.check_eq(ServiceError.too_many_requests().status, 429, "429 status")
+    t.check_eq(ServiceError.internal().status, 500, "500 status")
+    t.check_eq(ServiceError.service_unavailable().status, 503, "503 status")
+
+    se = StoreError { msg: "down" }
+    t.check_eq(se.message(), "down", "StoreError message")
+    be = BuildError { msg: "bad cfg" }
+    t.check_eq(be.message(), "bad cfg", "BuildError message")
+    nil
+  })
+
+  t.test("formats.av: email, object_id, url, uuid, CustomFormat, check_format boundaries", () {
+    cf = CustomFormat.new("hex", (s: String): Bool { s == "#fff" }, "bad hex")
+    t.check_eq(cf.name, "hex", "CustomFormat name")
+    t.check((cf.check)("#fff") && !(cf.check)("fff"), "CustomFormat check")
+
+    // Email valid boundaries: a-z, A-Z, 0-9, . _ % + - in local; a-z, A-Z, 0-9, - . in domain
+    t.check(is_email("azAZ09._%+-@azAZ09-a.co"), "email all valid local/domain chars and 2-char TLD")
+    t.check(!is_email(""), "email empty")
+    long_local = Buf.new(260)
+    for _i in 0..250 {
+      _ = _i
+      long_local.push_byte(97)
+    }
+    long_local.push_str("@a.co")
+    t.check(!is_email(long_local.to_s()), "email > 254 bytes rejected")
+    exact_254 = Buf.new(254)
+    for _i in 0..249 {
+      _ = _i
+      exact_254.push_byte(97)
+    }
+    exact_254.push_str("@a.co")
+    t.check(is_email(exact_254.to_s()), "email == 254 bytes accepted")
+    t.check(!is_email("a@@b.co"), "email double @ rejected")
+    t.check(!is_email("@b.co"), "email leading @ rejected")
+    t.check(!is_email("a@"), "email trailing @ rejected")
+    t.check(!is_email("noatsign.co"), "email missing @ rejected")
+    t.check(!is_email("a!b@b.co"), "email invalid local char rejected")
+    t.check(!is_email("a /@b.co"), "email space/slash local char rejected")
+    t.check(!is_email("a@b"), "email short domain < 3 rejected")
+    t.check(!is_email("a@.co"), "email leading dot domain rejected")
+    t.check(!is_email("a@b.co."), "email trailing dot domain rejected")
+    t.check(!is_email("a@b_c.co"), "email invalid domain char _ rejected")
+    t.check(!is_email("a@b..co"), "email double dot domain rejected")
+    t.check(!is_email("a@bcde"), "email missing dot in domain rejected")
+    t.check(!is_email("a@b.c"), "email 1-char TLD rejected")
+
+    // ObjectId boundaries: 0, 9, A, F, a, f and adjacent invalid bytes '/', ':', '@', 'G', '`', 'g'
+    t.check(is_object_id("09AFaf0123456789abcdefAB"), "object_id valid hex boundaries")
+    t.check(!is_object_id("09AFaf0123456789abcdefA"), "object_id len 23 rejected")
+    t.check(!is_object_id("09AFaf0123456789abcdefABC"), "object_id len 25 rejected")
+    t.check(!is_object_id("/9AFaf0123456789abcdefAB"), "object_id '/' rejected")
+    t.check(!is_object_id(":9AFaf0123456789abcdefAB"), "object_id ':' rejected")
+    t.check(!is_object_id("@9AFaf0123456789abcdefAB"), "object_id '@' rejected")
+    t.check(!is_object_id("G9AFaf0123456789abcdefAB"), "object_id 'G' rejected")
+    t.check(!is_object_id("`9AFaf0123456789abcdefAB"), "object_id '`' rejected")
+    t.check(!is_object_id("g9AFaf0123456789abcdefAB"), "object_id 'g' rejected")
+
+    // URL boundaries
+    t.check(is_url("https://example.com"), "https url valid")
+    t.check(is_url("http://example.com/a?b=1#c"), "http url with path/query/hash valid")
+    t.check(is_url("http://example.com?q=1"), "http url with query only valid")
+    t.check(is_url("http://example.com#frag"), "http url with hash only valid")
+    t.check(is_url("http://!a"), "http url with byte 33 (!) valid")
+    t.check(!is_url("ftp://example.com"), "ftp scheme rejected")
+    t.check(!is_url("https://"), "empty host after scheme rejected")
+    t.check(!is_url("http://a b"), "space byte 32 rejected")
+    t.check(!is_url("http://a\x7fb"), "DEL byte 127 rejected")
+    t.check(!is_url("http:///path"), "empty host before slash rejected")
+    t.check(!is_url("http://:8080"), "leading colon host rejected")
+
+    // UUID boundaries
+    t.check(is_uuid("09AFaf12-3456-7890-abcd-ef0123456789"), "uuid valid")
+    t.check(!is_uuid("09AFaf12-3456-7890-abcd-ef012345678"), "uuid len 35 rejected")
+    t.check(!is_uuid("09AFaf12_3456-7890-abcd-ef0123456789"), "uuid bad dash at 8")
+    t.check(!is_uuid("09AFaf12-3456_7890-abcd-ef0123456789"), "uuid bad dash at 13")
+    t.check(!is_uuid("09AFaf12-3456-7890_abcd-ef0123456789"), "uuid bad dash at 18")
+    t.check(!is_uuid("09AFaf12-3456-7890-abcd_ef0123456789"), "uuid bad dash at 23")
+    t.check(!is_uuid("09AFaf12-3456-7890-abcd-ef012345678g"), "uuid non-hex rejected")
+
+    // check_format all enum variants (pass + fail)
+    t.check(if _ = check_format(:none, "anything") { false } else { true }, "check_format :none")
+    t.check(if _ = check_format(:email, "a@b.co") { false } else { true }, "check_format :email ok")
+    t.check((check_format(:email, "bad") ?? "") == "must be a valid email", "check_format :email err")
+    t.check(if _ = check_format(:object_id, "09AFaf0123456789abcdefAB") { false } else { true }, "check_format :object_id ok")
+    t.check((check_format(:object_id, "bad") ?? "") == "must be a valid ObjectId", "check_format :object_id err")
+    t.check(if _ = check_format(:url, "https://a.co") { false } else { true }, "check_format :url ok")
+    t.check((check_format(:url, "bad") ?? "") == "must be a valid URL", "check_format :url err")
+    t.check(if _ = check_format(:uuid, "09AFaf12-3456-7890-abcd-ef0123456789") { false } else { true }, "check_format :uuid ok")
+    t.check((check_format(:uuid, "bad") ?? "") == "must be a valid UUID", "check_format :uuid err")
+    nil
+  })
+
+  t.test("types.av: dig_*, clone_*, normalize_* hit every branch", () {
+    t0 = time.from_unix(1700000000)
+    bs = "hi".bytes
+    rec: Record = [
+      "s": "abc",
+      "i": 7,
+      "f": 2.5,
+      "b": true,
+      "t": t0,
+      "bs": bs,
+      "nilv": nil,
+      "arr": [1, t0, ["k": "v"]],
+      "nested": ["x": "y", "n": nil],
+    ]
+    // Top-level and nested hits
+    t.check_eq(dig_str(rec, "s") ?? "", "abc", "dig_str hit")
+    t.check(if _ = dig_str(rec, "i") { false } else { true }, "dig_str wrong type")
+    t.check(if _ = dig_str(rec, "missing") { false } else { true }, "dig_str missing")
+
+    t.check_eq(dig_int(rec, "i") ?? -1, 7, "dig_int hit")
+    t.check(if _ = dig_int(rec, "s") { false } else { true }, "dig_int wrong type")
+    t.check(if _ = dig_int(rec, "missing") { false } else { true }, "dig_int missing")
+
+    t.check((dig_float(rec, "f") ?? 0.0) == 2.5, "dig_float float")
+    t.check((dig_float(rec, "i") ?? 0.0) == 7.0, "dig_float widens int")
+    t.check(if _ = dig_float(rec, "s") { false } else { true }, "dig_float wrong type")
+    t.check(if _ = dig_float(rec, "missing") { false } else { true }, "dig_float missing")
+
+    t.check(dig_bool(rec, "b") ?? false, "dig_bool hit")
+    t.check(if _ = dig_bool(rec, "s") { false } else { true }, "dig_bool wrong type")
+    t.check(if _ = dig_bool(rec, "missing") { false } else { true }, "dig_bool missing")
+
+    t.check(if tv = dig_time(rec, "t") { tv.unix_ms() == 1700000000000 } else { false }, "dig_time hit")
+    t.check(if _ = dig_time(rec, "s") { false } else { true }, "dig_time wrong type")
+    t.check(if _ = dig_time(rec, "missing") { false } else { true }, "dig_time missing")
+
+    t.check(if bv = dig_bytes(rec, "bs") { bv.size == 2 } else { false }, "dig_bytes hit")
+    t.check(if _ = dig_bytes(rec, "s") { false } else { true }, "dig_bytes wrong type")
+    t.check(if _ = dig_bytes(rec, "missing") { false } else { true }, "dig_bytes missing")
+
+    t.check(if _ = dig_record(rec, "nested") { true } else { false }, "dig_record hit")
+    t.check(if _ = dig_record(rec, "s") { false } else { true }, "dig_record wrong type")
+    t.check(if _ = dig_record(rec, "missing") { false } else { true }, "dig_record missing")
+
+    t.check(if av = dig_array(rec, "arr") { av.size == 3 } else { false }, "dig_array hit")
+    t.check(if _ = dig_array(rec, "s") { false } else { true }, "dig_array wrong type")
+    t.check(if _ = dig_array(rec, "missing") { false } else { true }, "dig_array missing")
+
+    // Dot-path edges: missing segment, nil leaf, traversing through non-hash
+    t.check_eq(dig_str(rec, "nested.x") ?? "", "y", "dig dot hit")
+    t.check(if _ = dig(rec, "nested.missing") { false } else { true }, "dig dot missing seg")
+    t.check(if _ = dig(rec, "nested.n") { false } else { true }, "dig dot nil leaf")
+    t.check(if _ = dig(rec, "s.child") { false } else { true }, "dig dot non-hash parent")
+    t.check(if _ = dig(rec, "nested.n.deeper") { false } else { true }, "dig dot through nil")
+
+    // clone_any & clone_record
+    cloned = clone_record(rec)
+    t.check_eq(dig_str(cloned, "nested.x") ?? "", "y", "clone_record deep copy")
+    _ = clone_any(42)
+
+    // normalize_any & normalize_record (strip_id, override_id, nested time/array/hash)
+    with_id: Record = ["id": "old", "t": t0, "arr": [t0, ["sub_t": t0]], "n": 1]
+    n1 = normalize_record(with_id, override_id: "99")
+    t.check_eq(dig_str(n1, "id") ?? "", "99", "normalize_record override_id")
+    t.check_eq(dig_str(n1, "t") ?? "", t0.iso(), "normalize_record time -> iso")
+    n2 = normalize_record(with_id, strip_id: true)
+    t.check(!n2.has("id"), "normalize_record strip_id")
+    n3 = normalize_record(with_id)
+    t.check_eq(dig_str(n3, "id") ?? "", "old", "normalize_record preserves id by default")
+    t.check(empty_record().size == 0, "empty_record")
+    _ = normalize_any(t0)
+    nil
+  })
+
+  t.test("mail.av: Mail.build validation, Mailer, MemoryMailer", () {
+    t.check_eq((MailError { msg: "boom" }).message(), "boom", "MailError message")
+
+    empty_to: Array(String) = []
+    // All invalid Mail.build branches
+    bad_cases = [
+      Mail.build("   ", "a@b.co", "s", "body"),
+      Mail.build("a\rb@c.co", "a@b.co", "s", "body"),
+      Mail.build("a\nb@c.co", "a@b.co", "s", "body"),
+      Mail.build("from@a.co", "   ", "s", "body"),
+      Mail.build("from@a.co", "a\nb@c.co", "s", "body"),
+      Mail.build("from@a.co", empty_to, "s", "body"),
+      Mail.build("from@a.co", ["ok@a.co", "  "], "s", "body"),
+      Mail.build("from@a.co", ["ok@a.co", "bad\r@a.co"], "s", "body"),
+      Mail.build("from@a.co", "a@b.co", "   ", "body"),
+      Mail.build("from@a.co", "a@b.co", "sub\nj", "body"),
+      Mail.build("from@a.co", "a@b.co", "sub", ""),
+      Mail.build("from@a.co", "a@b.co", "sub", "body", reply_to: "   "),
+      Mail.build("from@a.co", "a@b.co", "sub", "body", reply_to: "r\n@a.co"),
+    ]
+    for idx, res in bad_cases {
+      ok = switch res {
+        case MailError { true }
+        else { false }
+      }
+      t.check(ok, "Mail.build rejects invalid case ${idx}")
+    }
+
+    // Valid single and multi-recipient mails + Mailer.memory + MemoryMailer methods
+    m1 = Mail.build("from@a.co", "to@a.co", "Hi", "Hello", html: "<p>Hi</p>", reply_to: "r@a.co") else _ { panic("m1") }
+    m2 = Mail.build("from@a.co", ["a@a.co", "b@a.co"], "Hi2", "Hello2") else _ { panic("m2") }
+
+    mm = MemoryMailer.new()
+    mailer = mm.to_mailer()
+    _ = mailer.send(m1)
+    _ = mailer.send(m2)
+    t.check_eq(mm.count(), 2, "MemoryMailer count")
+    t.check(if g = mm.get_at(0) { g.from == "from@a.co" } else { false }, "MemoryMailer get_at(0)")
+    t.check(if _ = mm.get_at(-1) { false } else { true }, "MemoryMailer get_at(-1) nil")
+    t.check(if _ = mm.get_at(2) { false } else { true }, "MemoryMailer get_at(size) exact boundary nil")
+    t.check(if _ = mm.get_at(99) { false } else { true }, "MemoryMailer get_at(99) nil")
+    deliv = mm.delivered()
+    t.check_eq(deliv.size, 2, "MemoryMailer delivered size")
+    t.check_eq(deliv[1].to.size, 2, "MemoryMailer multi-recipient preserved")
+    mm.clear()
+    t.check_eq(mm.count(), 0, "MemoryMailer clear")
+
+    m_fac = Mailer.memory()
+    _ = m_fac.send(m1)
+    nil
+  })
+
+  t.finish()
+}

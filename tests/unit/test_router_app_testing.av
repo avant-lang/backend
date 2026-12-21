@@ -1,0 +1,429 @@
+import alumna {
+  App,
+  AppClient,
+  BuildError,
+  Cache,
+  Connections,
+  Context,
+  Cookie,
+  HeadersView,
+  Method,
+  ParamsView,
+  Record,
+  Result,
+  Rule,
+  Schema,
+  SerializerKind,
+  Service,
+  ServiceConfig,
+  ServiceError,
+  Session,
+  SocketClient,
+  build_ctx,
+  dig_str,
+  run_rule,
+}
+import alumna.router {
+  decode_body,
+  default_status_for,
+  encode_record_for,
+  encode_records_for,
+  headers_view_from_http,
+  http_verb_for,
+  normalize_path,
+  params_view_from_http,
+  parse_ws_method,
+  resolve_http_method,
+  resolve_route_path,
+  serializer_from_header,
+  write_error_response,
+  write_response,
+}
+import alumna.msgpack
+import std.fs
+import std.http
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("router.av: negotiation, codecs, responses, path/method resolution", () {
+    t.check_eq(SerializerKind.json.content_type(), "application/json", "json ct")
+    t.check_eq(SerializerKind.msgpack.content_type(), "application/msgpack", "mp ct")
+
+    t.check(if k = serializer_from_header("application/json") { k == :json } else { false }, "exact json")
+    t.check(if k = serializer_from_header("application/msgpack") { k == :msgpack } else { false }, "exact mp")
+    t.check(if k = serializer_from_header("application/x-msgpack; q=0.9") { k == :msgpack } else { false }, "x-msgpack")
+    t.check(if k = serializer_from_header("application/vnd.msgpack") { k == :msgpack } else { false }, "vnd.msgpack")
+    t.check(if k = serializer_from_header("text/html, application/problem+json; charset=utf-8") { k == :json } else { false }, "+json")
+    t.check(if _ = serializer_from_header("text/plain") { false } else { true }, "unknown ct -> nil")
+    t.check(if _ = serializer_from_header(nil) { false } else { true }, "nil ct -> nil")
+
+    // decode_body
+    t.check(switch decode_body(:json, "".bytes) { case Record { true } else { false } }, "empty body")
+    bad_u8 = Buf.new(2)
+    bad_u8.push_byte(0xff)
+    bad_u8.push_byte(0xfe)
+    t.check(switch decode_body(:json, bad_u8.to_bytes()) { case e: ServiceError { e.status == 400 } else { false } }, "invalid utf8 json")
+    t.check(switch decode_body(:json, "{bad".bytes) { case e: ServiceError { e.status == 400 } else { false } }, "bad json")
+    mp_ok = msgpack.encode_record(["a": 1]) else _ { panic("mp") }
+    t.check(switch decode_body(:msgpack, mp_ok) { case Record { true } else { false } }, "valid mp body")
+    t.check(switch decode_body(:msgpack, bad_u8.to_bytes()) { case e: ServiceError { e.status == 400 } else { false } }, "bad mp body")
+
+    // encode_record_for & encode_records_for
+    t.check(switch encode_record_for(:json, ["a": 1]) { case Bytes { true } else { false } }, "encode_record json")
+    t.check(switch encode_record_for(:msgpack, ["a": 1]) { case Bytes { true } else { false } }, "encode_record mp")
+    t.check(switch encode_records_for(:json, [["a": 1]]) { case Bytes { true } else { false } }, "encode_records json")
+    t.check(switch encode_records_for(:msgpack, [["a": 1]]) { case Bytes { true } else { false } }, "encode_records mp")
+
+    // default_status_for & write_error_response (details, no details, NaN fallback)
+    t.check_eq(default_status_for(:create), 201, "create 201")
+    t.check_eq(default_status_for(:remove), 204, "remove 204")
+    t.check_eq(default_status_for(:find), 200, "find 200")
+    e_det = write_error_response(ServiceError.unprocessable("bad", details: ["f": "err"]), :json)
+    t.check(e_det.status == 422 && (e_det.body_text() ?? "").contains("\"details\""), "error with details")
+    t.check_eq(write_error_response(ServiceError.internal("nan", details: ["x": 0.0 / 0.0]), :json).status, 500, "error NaN fallback")
+
+    // write_response: redirect, error, 204, json one/many/none/NaN, mp one/many/none/NaN, headers + cookies
+    c_red = Context.new("/x", :get)
+    c_red.http.location = "/to"
+    c_red.http.set_header("X-Test", "1")
+    c_red.http.add_cookie(Cookie { name: "c", value: "v" })
+    r_red = write_response(c_red, :json)
+    t.check(r_red.status == 302 && (r_red.headers().get("X-Test") ?? "") == "1", "redirect 302 + header")
+
+    c_err = Context.new("/x", :get)
+    c_err.error = ServiceError.forbidden()
+    t.check_eq(write_response(c_err, :json).status, 403, "write_response error")
+
+    c_204 = Context.new("/x", :remove)
+    t.check_eq(write_response(c_204, :json).status, 204, "write_response 204")
+
+    c_j1 = Context.new("/x", :get)
+    c_j1.set_record(["a": 1])
+    rj1 = write_response(c_j1, :json)
+    rm1 = write_response(c_j1, :msgpack)
+    t.check(rj1.status == 200 && (rj1.headers().get("Content-Type") ?? "").contains("json"), "json one")
+    t.check(rm1.status == 200 && (rm1.headers().get("Content-Type") ?? "").contains("msgpack"), "mp one")
+
+    c_jm = Context.new("/x", :find)
+    c_jm.set_records([["a": 1]])
+    t.check_eq(write_response(c_jm, :json).status, 200, "json many")
+    t.check_eq(write_response(c_jm, :msgpack).status, 200, "mp many")
+
+    c_jn = Context.new("/x", :get)
+    t.check_eq(write_response(c_jn, :json).status, 200, "json none")
+    t.check_eq(write_response(c_jn, :msgpack).status, 200, "mp none")
+
+    c_nan = Context.new("/x", :get)
+    c_nan.set_record(["x": 0.0 / 0.0])
+    t.check_eq(write_response(c_nan, :json).status, 500, "json NaN -> 500")
+    t.check_eq(write_response(c_nan, :msgpack).status, 500, "mp NaN -> 500")
+
+    // normalize_path, resolve_route_path, resolve_http_method, parse_ws_method, http_verb_for
+    t.check_eq(normalize_path("/ok"), "/ok", "normalize fast path")
+    t.check_eq(normalize_path("   "), "/", "normalize empty")
+    t.check_eq(normalize_path("items///"), "/items", "normalize no-slash + trailing")
+
+    has_svc = (p: String): Bool { p == "/items" || p == "/" }
+    t.check(if r = resolve_route_path("/items", has_svc) { r.service_path == "/items" } else { false }, "route exact")
+    t.check(if r = resolve_route_path("/items/42", has_svc) { r.service_path == "/items" && (r.resource_id ?? "") == "42" } else { false }, "route /base/id")
+    t.check(if r = resolve_route_path("/42", has_svc) { r.service_path == "/" && (r.resource_id ?? "") == "42" } else { false }, "route root /id")
+    t.check(if _ = resolve_route_path("/nope/1/2", has_svc) { false } else { true }, "route miss")
+
+    t.check(if m = resolve_http_method("GET", false) { m == :find } else { false }, "GET -> find")
+    t.check(if m = resolve_http_method("GET", true) { m == :get } else { false }, "GET id -> get")
+    t.check(if m = resolve_http_method("POST", false) { m == :create } else { false }, "POST -> create")
+    t.check(if m = resolve_http_method("PUT", true) { m == :update } else { false }, "PUT -> update")
+    t.check(if m = resolve_http_method("PATCH", true) { m == :patch } else { false }, "PATCH -> patch")
+    t.check(if m = resolve_http_method("DELETE", true) { m == :remove } else { false }, "DELETE -> remove")
+    t.check(if m = resolve_http_method("OPTIONS", false) { m == :options } else { false }, "OPTIONS -> options")
+    t.check(if _ = resolve_http_method("POST", true) { false } else { true }, "POST id -> nil")
+
+    for name in ["find", "get", "create", "update", "patch", "remove"] {
+      t.check(if _ = parse_ws_method(name) { true } else { false }, "parse_ws_method ${name}")
+    }
+    t.check(if _ = parse_ws_method("bad") { false } else { true }, "parse_ws_method bad")
+
+    t.check_eq(http_verb_for(:find), "GET", "verb find")
+    t.check_eq(http_verb_for(:get), "GET", "verb get")
+    t.check_eq(http_verb_for(:create), "POST", "verb create")
+    t.check_eq(http_verb_for(:update), "PUT", "verb update")
+    t.check_eq(http_verb_for(:patch), "PATCH", "verb patch")
+    t.check_eq(http_verb_for(:remove), "DELETE", "verb remove")
+    t.check_eq(http_verb_for(:options), "OPTIONS", "verb options")
+
+    req = http.Request.build("GET", "/x?a=1&b=2", headers: [http.Header { name: "X-A", value: "v" }])
+    t.check_eq(headers_view_from_http(req).get("x-a") ?? "", "v", "headers_view_from_http")
+    t.check_eq(params_view_from_http(req).get("b") ?? "", "2", "params_view_from_http")
+    nil
+  })
+
+  t.test("app.av & testing.av: App DSL errors, dispatch, WS, jobs, static, AppClient, SocketClient", () {
+    // Accumulate all App & ServiceConfig build errors
+    bad_app = App.new()
+      .max_body_size(-1)
+      .default_query_limit(-1)
+      .max_query_limit(-1)
+      .trust_proxies(:list, ["not-a-cidr"])
+      .cors(origins: ["*"], credentials: true)
+      .rate_limit(0)
+      .jwt("")
+      .jwt("sec", leeway: time.Duration.seconds(-1))
+      .every(time.Duration.seconds(0), () { })
+      .static_dir("/s", "")
+      .memory("/dup", setup: (s: ServiceConfig) {
+        _ = s.validate()
+          .cache(Cache.memory(), ttl: time.Duration.seconds(0))
+          .jwt("")
+          .jwt("sec", leeway: time.Duration.seconds(-1))
+      })
+      .memory("/dup")
+      .sqlite("/dup", ":memory:")
+      .sqlite("/badsql", "/no_such_dir_xyz/bad.db")
+    t.check(switch bad_app.compile() { case e: BuildError { e.message().contains("max_body_size") } else { false } }, "bad_app collects build errors")
+
+    // Valid app exercising all builders, rules, static, periodic job, on_stop LIFO, WS, internal ctx.call
+    sdir = "/tmp/alumna_unit_app_static"
+    _ = fs.remove_dir_all(sdir)
+    _ = fs.make_dir(sdir)
+    _ = fs.write("${sdir}/hi.txt", "hello")
+
+    stop_order = sync.Mutex(Array(Int)).new([])
+    job_ticks = sync.AtomicInt.new(0)
+    noop: Rule = (_c: Context): ServiceError? { nil }
+    sess = Session.new()
+    mc = Cache.memory()
+    sc = Schema.new().str("name")
+
+    app = App.new()
+      .max_body_size(256)
+      .default_query_limit(10)
+      .max_query_limit(50)
+      .default_serializer(:json)
+      .connections(Connections.memory())
+      .trust_proxies(:list, ["127.0.0.0/8"])
+      .before(noop)
+      .before_all([noop])
+      .after(noop)
+      .after_all([noop])
+      .after_commit(noop)
+      .after_commit_all([noop])
+      .on_error(noop)
+      .on_error_all([noop])
+      .cors()
+      .logger((_l: String) { })
+      .rate_limit(100)
+      .jwt("sec", required: false)
+      .session(sess, required: false)
+      .static_dir("/static", sdir)
+      .every(time.Duration.millis(10), () { _ = job_ticks.fetch_add(1) })
+      .on_stop(() { stop_order.with (a) { a.push(1) } })
+      .on_stop(() { stop_order.with (a) { a.push(2) } })
+      .memory("/items", schema: sc, setup: (s: ServiceConfig) {
+        _ = s.before(noop)
+          .before_all([noop])
+          .after(noop)
+          .after_all([noop])
+          .after_commit(noop)
+          .after_commit_all([noop])
+          .on_error(noop)
+          .on_error_all([noop])
+          .validate()
+          .cache(mc)
+          .jwt("sec", required: false)
+          .session(sess, required: false)
+      })
+      .sqlite("/sql", ":memory:")
+      .action("/ping", on: :find, handler: (c: Context): Record | ServiceError {
+        // Test internal ctx.call hit, internal error, and 404
+        _ = c.call("/items", :find)
+        _ = c.call("/items/9999", :get)
+        _ = c.call("/missing_svc", :find)
+        ["ok": true]
+      })
+      .memory("/auto_val", schema: sc)
+      .memory("/err_paths", setup: (s: ServiceConfig) {
+        _ = s.before((c: Context): ServiceError? {
+          if (c.headers.get("x-fail") ?? "") == "svc_bef" { return ServiceError.forbidden("sb") }
+          nil
+        })
+          .after((c: Context): ServiceError? {
+            if (c.headers.get("x-fail") ?? "") == "after" { return ServiceError.internal("af") }
+            nil
+          })
+          .after_commit((c: Context): ServiceError? {
+            if (c.headers.get("x-fail") ?? "") == "ac" { return ServiceError.internal("ac") }
+            nil
+          })
+      })
+      .before((c: Context): ServiceError? {
+        if (c.headers.get("x-fail") ?? "") == "app_bef" { return ServiceError.unauthorized("ab") }
+        nil
+      })
+      .memory("/")
+
+    // AppClient full methods + header override + static + 413 + 400 + 405 + 404 + dispatch error phases
+    client = AppClient.from_app(app) else _ { panic("client") }
+    client.set_header("X-Keep", "k")
+    client.set_header("X-Client", "1")
+    client.set_header("X-Client", "2")
+    t.check_eq(client.get("/static/hi.txt").status(), 200, "static mount via handle_http")
+    t.check_eq(client.get("/ping").status(), 200, "action + internal ctx.call")
+    t.check_eq(client.get("/err_paths", headers: [http.Header { name: "X-Fail", value: "app_bef" }]).status(), 401, "dispatch app before error")
+    t.check_eq(client.get("/err_paths", headers: [http.Header { name: "X-Fail", value: "svc_bef" }]).status(), 403, "dispatch svc before error")
+    t.check_eq(client.get("/err_paths", headers: [http.Header { name: "X-Fail", value: "after" }]).status(), 500, "dispatch after error")
+    t.check_eq(client.get("/err_paths", headers: [http.Header { name: "X-Fail", value: "ac" }]).status(), 500, "dispatch after_commit error")
+
+    // Separate app without "/" root mount & trust_mode: :none -> covers 404 and peer fallback
+    app_plain = App.new().memory("/only")
+    c_plain = AppClient.from_app(app_plain, peer: "") else _ { panic("c_plain") }
+    t.check_eq(c_plain.get("/only").status(), 200, "trust_mode :none empty peer")
+    t.check_eq(c_plain.get("/missing/path/here").status(), 404, "handle_http 404")
+
+    r_cr = client.post("/items", ["name": "a"])
+    t.check_eq(r_cr.status(), 201, "AppClient.post 201")
+    rec_cr = r_cr.json_record() else _ { panic("json_record") }
+    id = dig_str(rec_cr, "id") ?? ""
+    recs_list = client.get("/items").json_records() else _ { panic("json_records") }
+    t.check_eq(recs_list.size, 1, "AppClient.json_records")
+    t.check_eq(client.put("/items/${id}", ["name": "b"], headers: [http.Header { name: "Content-Type", value: "application/json" }]).status(), 200, "AppClient.put")
+    t.check_eq(client.patch("/items/${id}", ["name": "c"]).status(), 200, "AppClient.patch")
+    t.check_eq(client.delete("/items/${id}").status(), 204, "AppClient.delete")
+    t.check_eq(client.get("/items/${id}").status(), 404, "get after delete 404")
+    t.check_eq(client.request("POST", "/items/${id}", body: "{}".bytes).status(), 405, "POST with id -> 405")
+    t.check_eq(client.request("POST", "/items", body: "{bad".bytes).status(), 400, "bad json body -> 400")
+
+    big = Buf.new(300)
+    for _i in 0..300 {
+      _ = _i
+      big.push_byte(97)
+    }
+    t.check_eq(client.request("POST", "/items", body: big.to_bytes()).status(), 413, "payload too large -> 413")
+    t.check_eq(client.get("/root_id").status(), 404, "root service /id lookup")
+    t.check(if _ = r_cr.header("Content-Type") { true } else { false }, "AppResponse.header")
+
+    // SocketClient: valid calls, all error paths, pushed/pop_pushed, close
+    compiled = client.target
+    compiled.create_indexes() else _ { panic("create_indexes") }
+    sc_cli = SocketClient.open(compiled, ws_id: 7, headers: [http.Header { name: "X-Ws", value: "1" }])
+    t.check(sc_cli.send_raw(big.to_s()).contains("413"), "ws 413")
+    t.check(sc_cli.send_raw("{bad").contains("400"), "ws malformed json")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"bad\",\"path\":\"/items\"}").contains("400"), "ws bad method")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/no/such/path\"}").contains("404"), "ws 404")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"get\",\"path\":\"/items\",\"resource_id\":[]}").contains("400"), "ws bad resource_id type")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/items\",\"resource_id\":\"1\"}").contains("400"), "ws find with resource_id")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"create\",\"path\":\"/items\",\"data\":123}").contains("400"), "ws non-object data")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/items\",\"params\":123}").contains("400"), "ws non-object params")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/items\",\"params\":{\"a\":[]}}").contains("400"), "ws non-scalar param")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/items\",\"params\":{\"a\":null}}").contains("400"), "ws null param")
+    t.check(sc_cli.send_raw("{\"id\":1,\"method\":\"find\",\"path\":\"/items\",\"params\":{\"s\":\"x\",\"i\":1,\"f\":1.5,\"b\":true}}").contains("result"), "ws scalar params ok")
+    t.check(switch sc_cli.call(:create, "/items", id: 2, data: ["name": "ws1"]) { case Record { true } else { false } }, "SocketClient.call create")
+    t.check(switch sc_cli.call(:get, "/items", id: 3, resource_id: "2") { case Record { true } else { false } }, "SocketClient.call get")
+    t.check(sc_cli.send_raw("{\"id\":4,\"method\":\"get\",\"path\":\"/items\",\"resource_id\":2}").contains("result"), "ws int resource_id")
+    t.check(sc_cli.send_raw("{\"method\":\"create\",\"path\":\"/items\",\"data\":{}}").contains("details"), "ws validation error with details & nil id")
+    t.check(sc_cli.send_raw("{\"method\":\"remove\",\"path\":\"/items\",\"resource_id\":\"2\"}").contains("success"), "ws remove Result.none & nil id")
+
+    // Push via Connections -> SocketClient inbox (text + bytes)
+    _ = compiled.connections.send(sc_cli.connection_id, "push1")
+    _ = compiled.connections.send(sc_cli.connection_id, "push2")
+    _ = compiled.connections.send_bytes(sc_cli.connection_id, "b".bytes)
+    t.check_eq(sc_cli.pushed_count(), 2, "pushed_count == 2")
+    t.check_eq(sc_cli.pushed().size, 2, "pushed().size == 2")
+    t.check_eq(sc_cli.pop_pushed() ?? "", "push1", "pop_pushed 1")
+    t.check_eq(sc_cli.pop_pushed() ?? "", "push2", "pop_pushed 2")
+    t.check(if _ = sc_cli.pop_pushed() { false } else { true }, "pop_pushed empty -> nil")
+
+    sc_cli.close()
+    t.check(sc_cli.send_raw("{\"id\":5,\"method\":\"find\",\"path\":\"/items\"}").contains("401"), "ws after close -> 401")
+
+    // Real loopback mount_server + HTTP + WebSocket (covers mount_server & ws_push_socket)
+    port_ch = sync.Channel(Int).new(1)
+    closer_ch = sync.Channel(http.ServerCloser).new(1)
+    srv_done = sync.Channel(Bool).new(1)
+    app_live = compiled
+    _ = spawn {
+      srv = http.listen(0, host: "127.0.0.1", loops: 1) else _ { panic("listen") }
+      _ = app_live.mount_server(srv)
+      _ = port_ch.send(srv.port())
+      _ = closer_ch.send(srv.closer())
+      srv.serve()
+      _ = srv_done.send(true)
+    }
+    port = port_ch.recv() ?? panic("port")
+    closer = closer_ch.recv() ?? panic("closer")
+    resp_live = http.get("http://127.0.0.1:${port}/items") else _ { panic("http.get") }
+    t.check_eq(resp_live.status, 200, "live loopback HTTP via mount_server")
+
+    // Raw TCP WebSocket upgrade + masked text frame + masked binary frame + server push
+    tcp = net.TcpConn.connect("127.0.0.1", port) else _ { panic("tcp") }
+    _ = tcp.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    hs_bs = tcp.read(512) else _ { panic("hs read") }
+    t.check(hs_bs.size > 0, "live WS upgrade handshake succeeded")
+
+    // Masked text frame: {"id":1,"method":"find","path":"/items"} (len 40, mask 0,0,0,0)
+    ws_txt = "{\"id\":1,\"method\":\"find\",\"path\":\"/items\"}".bytes
+    f_txt = Buf.new(6 + ws_txt.size)
+    f_txt.push_byte(0x81)
+    f_txt.push_byte(0x80 | ws_txt.size)
+    f_txt.push_byte(0)
+    f_txt.push_byte(0)
+    f_txt.push_byte(0)
+    f_txt.push_byte(0)
+    f_txt.push_bytes(ws_txt)
+    _ = tcp.write(f_txt.to_bytes())
+    r_bs = tcp.read(512) else _ { panic("r read") }
+    t.check(r_bs.size > 0, "live WS text frame got reply")
+
+    // Masked binary frame: 3 bytes (triggers Binary frames not supported)
+    f_bin = Buf.new(9)
+    f_bin.push_byte(0x82)
+    f_bin.push_byte(0x83)
+    f_bin.push_byte(0)
+    f_bin.push_byte(0)
+    f_bin.push_byte(0)
+    f_bin.push_byte(0)
+    f_bin.push_byte(1)
+    f_bin.push_byte(2)
+    f_bin.push_byte(3)
+    _ = tcp.write(f_bin.to_bytes())
+    rb_bs = tcp.read(512) else _ { panic("rb read") }
+    t.check(rb_bs.size > 0, "live WS binary frame got error reply")
+
+    // Exercise ws_push_socket close via close_all(), then close TCP and server
+    compiled.connections.close_all()
+    tcp.close()
+    closer.close()
+    _ = srv_done.recv()
+
+    // Periodic jobs run & stop cleanly
+    stop_flag = sync.AtomicBool.new(false)
+    jobs_done = compiled.start_jobs(stop_flag)
+    waited_j = 0
+    while job_ticks.load() == 0 && waited_j < 1000 {
+      time.sleep(time.Duration.millis(5))
+      waited_j += 5
+    }
+    stop_flag.store(true)
+    _ = jobs_done.recv()
+    t.check(job_ticks.load() >= 1, "periodic job ran")
+
+    // close() runs on_stop in LIFO order and is idempotent
+    compiled.close()
+    compiled.close()
+    t.check(stop_order.with (a): Bool { a.size == 2 && a[0] == 2 && a[1] == 1 }, "on_stop LIFO & idempotent close")
+
+    // build_ctx & run_rule
+    rr = run_rule((_c: Context): ServiceError? { ServiceError.bad_request("rr") }, path: "/t")
+    t.check(if e = rr.error { e.status == 400 } else { false }, "run_rule returns error")
+    _ = build_ctx()
+
+    _ = fs.remove_dir_all(sdir)
+    nil
+  })
+
+  t.finish()
+}

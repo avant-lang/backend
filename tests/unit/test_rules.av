@@ -1,0 +1,454 @@
+import alumna {
+  Cache,
+  Context,
+  HeadersView,
+  ParamsView,
+  RateHit,
+  RateLimitStore,
+  Record,
+  Schema,
+  ServiceError,
+  Session,
+  SessionStore,
+  StoreError,
+  cache,
+  cookie_value,
+  cors,
+  jwt_encode,
+  jwt_rule,
+  jwt_verify,
+  logger,
+  rate_limit,
+  timestamp,
+  validate,
+}
+import std.base64
+import std.crypto
+import std.sync
+import std.testing
+import std.time
+
+fn make_failing_cache(fail_on: String): Cache {
+  mc = Cache.memory()
+  Cache.new(
+    (k: String): Bytes? | StoreError {
+      if fail_on == "get" || (fail_on == "fgen" && k.contains(":fgen:")) || (fail_on == "find_get" && k.contains(":find:")) {
+        return StoreError { msg: "boom" }
+      }
+      mc.get(k)
+    },
+    (k: String, v: Bytes, ttl: time.Duration): Void | StoreError {
+      if fail_on == "set" { return StoreError { msg: "boom" } }
+      mc.set(k, v, ttl)
+    },
+    (k: String, v: Bytes, ttl: time.Duration): Bool | StoreError {
+      if fail_on == "set_nx" { return StoreError { msg: "boom" } }
+      mc.set_nx(k, v, ttl)
+    },
+    (k: String): Void | StoreError {
+      if fail_on == "delete" { return StoreError { msg: "boom" } }
+      mc.delete(k)
+    },
+    (k: String): Int | StoreError {
+      if fail_on == "incr" { return StoreError { msg: "boom" } }
+      mc.incr(k)
+    }
+  )
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("rules.av: validate, timestamp, cors, logger", () {
+    sc = Schema.new().str("name")
+    vr = validate(sc)
+    c_ok = Context.new("/x", :create, data: ["name": "ok"])
+    t.check(if _ = (vr)(c_ok) { false } else { true }, "validate ok")
+    c_bad = Context.new("/x", :create)
+    t.check(if e = (vr)(c_bad) { e.status == 422 } else { false }, "validate 422")
+
+    tr = timestamp(["created_at", "updated_at"])
+    _ = (tr)(c_ok)
+    t.check(c_ok.data.has("created_at") && c_ok.data.has("updated_at"), "timestamp sets fields")
+
+    // CORS wildcard + specific origin + credentials + OPTIONS
+    c_wild = cors()
+    ctx_opt = Context.new("/x", :options)
+    _ = (c_wild)(ctx_opt)
+    t.check_eq(ctx_opt.http.status ?? 0, 204, "cors wildcard options -> 204")
+
+    c_spec = cors(origins: ["https://a.test"], credentials: true, max_age: time.Duration.seconds(0))
+    hv = HeadersView.empty()
+    hv.set("origin", "https://a.test")
+    ctx_s = Context.new("/x", :get, headers: hv)
+    _ = (c_spec)(ctx_s)
+    t.check(if hm = ctx_s.http.headers_opt() { (hm.get("Access-Control-Allow-Origin") ?? "") == "https://a.test" && (hm.get("Vary") ?? "") == "Origin" && (hm.get("Access-Control-Allow-Credentials") ?? "") == "true" } else { false }, "cors specific origin + vary + credentials")
+    ctx_miss = Context.new("/x", :get)
+    _ = (c_spec)(ctx_miss)
+    t.check(if _ = ctx_miss.http.headers_opt() { false } else { true }, "cors missing origin no header")
+
+    // Logger across before, after (location, error, custom status, create, remove, find, id, control chars)
+    lines = sync.Mutex(Array(String)).new([])
+    lr = logger((line: String) { lines.with (arr) { arr.push(line) } })
+    cl = Context.new("/items\n\"bad", :create, id: "42", remote_ip: "1.2.3.4", http_method: "POST")
+    cl.set_phase(:before)
+    _ = (lr)(cl)
+    cl.set_phase(:after)
+    _ = (lr)(cl)
+    cl.http.location = "/redir"
+    _ = (lr)(cl)
+    cl.http.location = nil
+    cl.error = ServiceError.not_found()
+    _ = (lr)(cl)
+    cl.error = nil
+    cl.http.status = 202
+    _ = (lr)(cl)
+    cl_rem = Context.new("/items", :remove)
+    cl_rem.set_phase(:after)
+    _ = (lr)(cl_rem)
+    cl_find = Context.new("/items", :find)
+    cl_find.set_phase(:after)
+    _ = (lr)(cl_find)
+    t.check_eq(lines.with (arr): Int { arr.size }, 6, "logger emitted 6 lines")
+    nil
+  })
+
+  t.test("rules.av: rate_limit and MemoryRateLimitStore", () {
+    rls = RateLimitStore.memory(cleanup_every: 0, max_entries: 0)
+    t.check(switch rls.hit("k", time.Duration.seconds(0)) { case StoreError { true } else { false } }, "rl rejects 0 window")
+    t.check(switch rls.hit("k", time.Duration.millis(4000000000000)) { case RateHit { true } else { false } }, "rl clamps huge window")
+
+    rls2 = RateLimitStore.memory(cleanup_every: 2, max_entries: 2)
+    h1 = rls2.hit("a", time.Duration.seconds(60)) else _ { panic("h1") }
+    h2 = rls2.hit("a", time.Duration.seconds(60)) else _ { panic("h2") }
+    t.check(h1.count == 1 && h2.count == 2, "rl increments within window")
+    _ = rls2.hit("exp", time.Duration.millis(10))
+    time.sleep(time.Duration.millis(25))
+    _ = rls2.hit("b", time.Duration.seconds(60))
+    _ = rls2.hit("c", time.Duration.seconds(60))
+    _ = rls2.hit("d", time.Duration.seconds(60))
+
+    rl_rule = rate_limit(1, window: time.Duration.seconds(60), store: rls2, key_fn: (c: Context): String { c.path })
+    t.check(if _ = (rl_rule)(Context.new("/p", :options)) { false } else { true }, "rl skips options")
+    t.check(if _ = (rl_rule)(Context.new("/p", :get)) { false } else { true }, "rl allows 1st hit")
+    t.check(if e = (rl_rule)(Context.new("/p", :get)) { e.status == 429 } else { false }, "rl blocks 2nd hit with 429")
+
+    bad_rls = RateLimitStore.new((_k: String, _w: time.Duration): RateHit | StoreError { StoreError { msg: "fail" } })
+    rl_bad = rate_limit(5, store: bad_rls)
+    t.check(if e = (rl_bad)(Context.new("/p", :get)) { e.status == 500 } else { false }, "rl store error -> 500")
+    nil
+  })
+
+  t.test("rules.av: cache rule all paths and error handling", () {
+    mc = Cache.memory()
+    cr = cache(mc, ttl: time.Duration.seconds(30))
+
+    // skip_providers
+    c_int = Context.new("/items", :get, id: "1", provider: :internal)
+    c_int.set_phase(:before)
+    t.check(if _ = (cr)(c_int) { false } else { true }, "cache skips internal before")
+    c_int.set_phase(:after)
+    t.check(if _ = (cr)(c_int) { false } else { true }, "cache skips internal after")
+
+    // Non before/after phase is no-op
+    c_ac = Context.new("/items", :get, id: "1")
+    c_ac.set_phase(:after_commit)
+    t.check(if _ = (cr)(c_ac) { false } else { true }, "cache ignores after_commit")
+
+    // GET miss -> after populates -> GET hit -> corrupt JSON & invalid UTF-8 deleted
+    c_get = Context.new("/items", :get, id: "1")
+    c_get.set_phase(:before)
+    _ = (cr)(c_get)
+    t.check(!c_get.cache_hit, "get miss")
+    c_get.set_phase(:after)
+    c_get.set_record(["id": "1", "v": "ok"])
+    _ = (cr)(c_get)
+
+    c_get2 = Context.new("/items", :get, id: "1")
+    c_get2.set_phase(:before)
+    _ = (cr)(c_get2)
+    t.check(c_get2.cache_hit, "get hit")
+    c_get2.set_phase(:after)
+    _ = (cr)(c_get2)
+
+    // Corrupt JSON and invalid UTF-8 in get cache entry
+    mc.set("alumna:get:6:/items:1", "{bad".bytes, time.Duration.seconds(30)) else _ { panic("corrupt") }
+    c_cor1 = Context.new("/items", :get, id: "1")
+    c_cor1.set_phase(:before)
+    _ = (cr)(c_cor1)
+    t.check(!c_cor1.cache_hit, "corrupt json get entry evicted")
+    bad_utf8 = Buf.new(2)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0xfe)
+    mc.set("alumna:get:6:/items:1", bad_utf8.to_bytes(), time.Duration.seconds(30)) else _ { panic("utf8") }
+    c_cor2 = Context.new("/items", :get, id: "1")
+    c_cor2.set_phase(:before)
+    _ = (cr)(c_cor2)
+    t.check(!c_cor2.cache_hit, "invalid utf8 get entry evicted")
+
+    // FIND parse_error, miss -> after populates -> hit -> corrupt json & utf8 -> mutation invalidates
+    c_fbad = Context.new("/items", :find, params: ParamsView.new([("$limit", "-1")]))
+    c_fbad.set_phase(:before)
+    t.check(if e = (cr)(c_fbad) { e.status == 400 } else { false }, "find parse_error returned in before")
+    c_fbad.set_phase(:after)
+    c_fbad.set_records([])
+    _ = (cr)(c_fbad)
+
+    c_f1 = Context.new("/items", :find)
+    c_f1.set_phase(:before)
+    _ = (cr)(c_f1)
+    c_f1.set_phase(:after)
+    c_f1.set_records([["id": "1"]])
+    _ = (cr)(c_f1)
+
+    c_f2 = Context.new("/items", :find)
+    c_f2.set_phase(:before)
+    _ = (cr)(c_f2)
+    t.check(c_f2.cache_hit, "find hit")
+
+    // Corrupt find entry (bad json & bad utf8)
+    fp = c_f1.query().fingerprint()
+    fk = "alumna:find:0:6:/items:${fp}"
+    mc.set(fk, "[bad".bytes, time.Duration.seconds(30)) else _ { panic("fk bad") }
+    c_fc1 = Context.new("/items", :find)
+    c_fc1.set_phase(:before)
+    _ = (cr)(c_fc1)
+    t.check(!c_fc1.cache_hit, "corrupt find json evicted")
+    mc.set(fk, bad_utf8.to_bytes(), time.Duration.seconds(30)) else _ { panic("fk utf8") }
+    c_fc2 = Context.new("/items", :find)
+    c_fc2.set_phase(:before)
+    _ = (cr)(c_fc2)
+    t.check(!c_fc2.cache_hit, "corrupt find utf8 evicted")
+
+    // Mutations: create, update with NaN (triggers delete fallback), remove
+    c_cr = Context.new("/items", :create)
+    c_cr.set_phase(:after)
+    c_cr.set_record(["id": "2", "v": "a"])
+    _ = (cr)(c_cr)
+    c_up = Context.new("/items", :update, id: "2")
+    c_up.set_phase(:after)
+    c_up.set_record(["id": "2", "bad": 0.0 / 0.0])
+    _ = (cr)(c_up)
+    c_rm = Context.new("/items", :remove, id: "2")
+    c_rm.set_phase(:after)
+    _ = (cr)(c_rm)
+
+    // StoreError propagation across get, fgen, find_get, incr, delete, set, set_nx
+    for mode in ["get", "fgen", "find_get", "incr", "delete", "set", "set_nx"] {
+      fc = cache(make_failing_cache(mode))
+      if mode == "get" {
+        cx = Context.new("/items", :get, id: "1")
+        cx.set_phase(:before)
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on get")
+      } else if mode == "fgen" {
+        cx = Context.new("/items", :find)
+        cx.set_phase(:before)
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on fgen before")
+        cx2 = Context.new("/items", :find)
+        cx2.set_phase(:after)
+        cx2.set_records([])
+        t.check(if e = (fc)(cx2) { e.status == 500 } else { false }, "cache store error on fgen after")
+      } else if mode == "find_get" {
+        cx = Context.new("/items", :find)
+        cx.set_phase(:before)
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on find_get")
+      } else if mode == "incr" {
+        cx = Context.new("/items", :create)
+        cx.set_phase(:after)
+        cx.set_record(["id": "1"])
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on incr")
+      } else if mode == "delete" {
+        cx = Context.new("/items", :remove, id: "1")
+        cx.set_phase(:after)
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on remove delete")
+        cx2 = Context.new("/items", :update, id: "1")
+        cx2.set_phase(:after)
+        cx2.set_record(["id": "1", "nan": 0.0 / 0.0])
+        t.check(if e = (fc)(cx2) { e.status == 500 } else { false }, "cache store error on NaN delete")
+      } else if mode == "set" {
+        cx = Context.new("/items", :create)
+        cx.set_phase(:after)
+        cx.set_record(["id": "1"])
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on set")
+      } else if mode == "set_nx" {
+        cx = Context.new("/items", :get, id: "1")
+        cx.set_phase(:after)
+        cx.set_record(["id": "1"])
+        t.check(if e = (fc)(cx) { e.status == 500 } else { false }, "cache store error on get set_nx")
+        cx2 = Context.new("/items", :find)
+        cx2.set_phase(:after)
+        cx2.set_records([])
+        t.check(if e = (fc)(cx2) { e.status == 500 } else { false }, "cache store error on find set_nx")
+      }
+    }
+    nil
+  })
+
+  t.test("rules.av: cookie_value, SessionStore, Session", () {
+    t.check(if _ = cookie_value("", "a") { false } else { true }, "cookie_value empty header")
+    t.check(if _ = cookie_value("a=1", "") { false } else { true }, "cookie_value empty name")
+    t.check_eq(cookie_value(" ; a=1 ; b = 2 ; c=3 ", "c") ?? "", "3", "cookie_value parses trimmed")
+    t.check(if _ = cookie_value("a=1; noval", "missing") { false } else { true }, "cookie_value missing")
+
+    ss = SessionStore.memory(ttl: time.Duration.seconds(60), cleanup_every: 0, max_entries: 0)
+    t.check(switch (ss.set_fn)("s1", "{}", time.Duration.seconds(0)) { case StoreError { true } else { false } }, "session store rejects 0 ttl")
+    (ss.set_fn)("s1", "{}", time.Duration.millis(4000000000000)) else _ { panic("huge") }
+
+    ss2 = SessionStore.memory(ttl: time.Duration.seconds(60), cleanup_every: 2, max_entries: 2)
+    (ss2.set_fn)("exp_prune", "{}", time.Duration.millis(5)) else _ { panic("exp_prune") }
+    time.sleep(time.Duration.millis(15))
+    // 2nd set triggers prune(now) which sweeps expired "exp_prune"
+    (ss2.set_fn)("exp", "{}", time.Duration.millis(5)) else _ { panic("exp") }
+    time.sleep(time.Duration.millis(15))
+    t.check(switch (ss2.get_fn)("exp") { case nil { true } else { false } }, "expired session deleted on get")
+    (ss2.set_fn)("a", "{}", time.Duration.seconds(60)) else _ { panic("a") }
+    (ss2.set_fn)("b", "{}", time.Duration.seconds(60)) else _ { panic("b") }
+    (ss2.set_fn)("c", "{}", time.Duration.seconds(60)) else _ { panic("c") }
+
+    sess = Session.new(store: ss2)
+    sr_req = sess.rule(required: true)
+    sr_opt = sess.rule(required: false)
+
+    t.check(if _ = (sr_req)(Context.new("/x", :options)) { false } else { true }, "session skips options")
+    t.check(if _ = (sr_req)(Context.new("/x", :get, provider: :internal)) { false } else { true }, "session skips internal")
+    t.check(if _ = (sr_opt)(Context.new("/x", :get)) { false } else { true }, "optional session allows missing")
+    t.check(if e = (sr_req)(Context.new("/x", :get)) { e.status == 401 } else { false }, "required session 401")
+
+    c_start = Context.new("/login", :create)
+    t.check(switch sess.start(c_start, ["u": "1"], ttl: time.Duration.seconds(0)) { case e: ServiceError { e.status == 400 } else { false } }, "start rejects 0 ttl")
+    t.check(switch sess.start(c_start, ["nan": 0.0 / 0.0]) { case e: ServiceError { e.status == 500 } else { false } }, "start rejects NaN")
+    sid = sess.start(c_start, ["u": "1"]) else _ { panic("start") }
+    t.check(sid.size == 64, "start returns 64-hex sid")
+
+    hv_s = HeadersView.empty()
+    hv_s.set("cookie", "alumna_sid=${sid}")
+    c_auth = Context.new("/me", :get, headers: hv_s)
+    t.check(if _ = (sr_req)(c_auth) { false } else { true }, "valid session accepted")
+
+    // Rotate replaces old sid
+    sid2 = sess.rotate(c_auth, ["u": "1", "role": "admin"]) else _ { panic("rotate") }
+    t.check(sid2 != sid, "rotate issues new sid")
+
+    // Corrupt JSON stored under sid is evicted -> 401
+    (ss2.set_fn)(sid2, "{bad", time.Duration.seconds(60)) else _ { panic("corrupt") }
+    hv_c = HeadersView.empty()
+    hv_c.set("cookie", "alumna_sid=${sid2}")
+    t.check(if e = (sr_req)(Context.new("/me", :get, headers: hv_c)) { e.status == 401 } else { false }, "corrupt session evicted -> 401")
+
+    // Unknown sid cookie returns nil from store -> 401
+    hv_unk = HeadersView.empty()
+    hv_unk.set("cookie", "alumna_sid=does-not-exist")
+    t.check(if e = (sr_req)(Context.new("/me", :get, headers: hv_unk)) { e.status == 401 } else { false }, "unknown session sid -> 401")
+
+    // Stop clears session
+    sess.stop(c_auth) else _ { panic("stop") }
+
+    // Rotate where delete of old_sid fails -> 500
+    del_fail_ss = SessionStore.new(
+      time.Duration.seconds(60),
+      (_s: String): String? | StoreError { nil },
+      (_s: String, _v: String, _t: time.Duration): Void | StoreError { nil },
+      (_s: String): Void | StoreError { StoreError { msg: "del fail" } }
+    )
+    del_fail_sess = Session.new(store: del_fail_ss)
+    hv_df = HeadersView.empty()
+    hv_df.set("cookie", "alumna_sid=old123")
+    t.check(switch del_fail_sess.rotate(Context.new("/x", :create, headers: hv_df), ["u": 1]) { case e: ServiceError { e.status == 500 } else { false } }, "rotate delete store error -> 500")
+
+    // Failing SessionStore -> 500 across rule, start, stop, rotate
+    bad_ss = SessionStore.new(
+      time.Duration.seconds(60),
+      (_s: String): String? | StoreError { StoreError { msg: "g" } },
+      (_s: String, _v: String, _t: time.Duration): Void | StoreError { StoreError { msg: "s" } },
+      (_s: String): Void | StoreError { StoreError { msg: "d" } }
+    )
+    bad_sess = Session.new(store: bad_ss)
+    hv_b = HeadersView.empty()
+    hv_b.set("cookie", "alumna_sid=abc")
+    t.check(if e = (bad_sess.rule())(Context.new("/x", :get, headers: hv_b)) { e.status == 500 } else { false }, "session rule store error -> 500")
+    t.check(switch bad_sess.start(Context.new("/x", :create), ["u": 1]) { case e: ServiceError { e.status == 500 } else { false } }, "session start store error -> 500")
+    t.check(switch bad_sess.stop(Context.new("/x", :create, headers: hv_b)) { case e: ServiceError { e.status == 500 } else { false } }, "session stop store error -> 500")
+    nil
+  })
+
+  t.test("rules.av: JWT encode, verify, and jwt_rule all edge cases", () {
+    sec = "super-secret"
+    t.check(switch jwt_encode(["sub": "1"], "") { case e: ServiceError { e.status == 500 } else { false } }, "jwt_encode empty secret")
+    t.check(switch jwt_encode(["nan": 0.0 / 0.0], sec) { case e: ServiceError { e.status == 500 } else { false } }, "jwt_encode NaN")
+
+    now_s = time.now().sec
+    tok = jwt_encode(["sub": "1", "exp": now_s + 60, "nbf": now_s - 5, "iat": now_s - 5, "iss": "my-iss", "aud": ["a", "b"]], sec) else _ { panic("tok") }
+    t.check(switch jwt_verify(tok, sec, iss: "my-iss", aud: "b") { case Record { true } else { false } }, "jwt_verify valid with array aud")
+
+    // String aud + float exp
+    p_s: Record = ["exp": (now_s + 60).to_f(), "iss": "my-iss", "aud": "one"]
+    tok_s = jwt_encode(p_s, sec) else _ { panic("tok_s") }
+    t.check(switch jwt_verify(tok_s, sec, iss: "my-iss", aud: "one") { case Record { true } else { false } }, "jwt_verify valid with string aud + float exp")
+
+    // Error paths in jwt_verify
+    t.check(switch jwt_verify(tok, "") { case e: ServiceError { e.status == 500 } else { false } }, "empty secret")
+    t.check(switch jwt_verify(tok, sec, leeway: time.Duration.seconds(-1)) { case e: ServiceError { e.status == 401 } else { false } }, "negative leeway")
+    t.check(switch jwt_verify("a.b", sec) { case e: ServiceError { e.status == 401 } else { false } }, "parts != 3")
+    t.check(switch jwt_verify("a..c", sec) { case e: ServiceError { e.status == 401 } else { false } }, "empty part")
+    t.check(switch jwt_verify("!!!.b.c", sec) { case e: ServiceError { e.status == 401 } else { false } }, "bad header b64")
+
+    // Non-HS256 alg
+    bad_hdr = "{\"alg\":\"none\"}".bytes.to_base64_url()
+    t.check(switch jwt_verify("${bad_hdr}.e30.sig", sec) { case e: ServiceError { e.status == 401 } else { false } }, "non-HS256 rejected")
+
+    // Bad sig b64 & invalid sig
+    h_ok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    t.check(switch jwt_verify("${h_ok}.e30.!!!", sec) { case e: ServiceError { e.status == 401 } else { false } }, "bad sig b64")
+    t.check(switch jwt_verify("${h_ok}.e30.AAAA", sec) { case e: ServiceError { e.status == 401 } else { false } }, "wrong sig")
+
+    // Valid sig over invalid JSON payload
+    bad_p = "not-json".bytes.to_base64_url()
+    bad_p_sig = crypto.hmac_sha256(sec.bytes, "${h_ok}.${bad_p}".bytes).to_base64_url()
+    t.check(switch jwt_verify("${h_ok}.${bad_p}.${bad_p_sig}", sec) { case e: ServiceError { e.status == 401 } else { false } }, "invalid json payload")
+
+    // Expired, nbf future, iat future, non-numeric claim, nil claim, iss mismatch/missing, aud mismatch/missing/wrong-type
+    t_exp = jwt_encode(["exp": now_s - 10], sec) else _ { panic("exp") }
+    t.check(switch jwt_verify(t_exp, sec) { case e: ServiceError { e.status == 401 } else { false } }, "expired token")
+    t_nbf = jwt_encode(["nbf": now_s + 60], sec) else _ { panic("nbf") }
+    t.check(switch jwt_verify(t_nbf, sec) { case e: ServiceError { e.status == 401 } else { false } }, "nbf future")
+    t_iat = jwt_encode(["iat": now_s + 60], sec) else _ { panic("iat") }
+    t.check(switch jwt_verify(t_iat, sec) { case e: ServiceError { e.status == 401 } else { false } }, "iat future")
+    t_badc = jwt_encode(["exp": "str"], sec) else _ { panic("badc") }
+    t.check(switch jwt_verify(t_badc, sec) { case e: ServiceError { e.status == 401 } else { false } }, "non-numeric exp")
+    t_nilc = jwt_encode(["exp": nil], sec) else _ { panic("nilc") }
+    t.check(switch jwt_verify(t_nilc, sec) { case e: ServiceError { e.status == 401 } else { false } }, "nil exp")
+    t.check(switch jwt_verify(tok, sec, iss: "wrong") { case e: ServiceError { e.status == 401 } else { false } }, "iss mismatch")
+    t_noiss = jwt_encode(["sub": "1"], sec) else _ { panic("noiss") }
+    t.check(switch jwt_verify(t_noiss, sec, iss: "want") { case e: ServiceError { e.status == 401 } else { false } }, "iss missing")
+    t.check(switch jwt_verify(tok, sec, aud: "nope") { case e: ServiceError { e.status == 401 } else { false } }, "aud array mismatch")
+    t.check(switch jwt_verify(t_noiss, sec, aud: "want") { case e: ServiceError { e.status == 401 } else { false } }, "aud missing")
+    t_badaud = jwt_encode(["aud": 123], sec) else _ { panic("badaud") }
+    t.check(switch jwt_verify(t_badaud, sec, aud: "want") { case e: ServiceError { e.status == 401 } else { false } }, "aud wrong type")
+    t_nilaud = jwt_encode(["aud": nil], sec) else _ { panic("nilaud") }
+    t.check(switch jwt_verify(t_nilaud, sec, aud: "want") { case e: ServiceError { e.status == 401 } else { false } }, "aud nil")
+
+    // jwt_rule: options, skip_providers, Bearer, wrong scheme, empty scheme, required true/false
+    jr = jwt_rule(sec)
+    t.check(if _ = (jr)(Context.new("/x", :options)) { false } else { true }, "jwt_rule skips options")
+    t.check(if _ = (jr)(Context.new("/x", :get, provider: :local)) { false } else { true }, "jwt_rule skips local")
+    hv_ok = HeadersView.empty()
+    hv_ok.set("authorization", "Bearer ${tok}")
+    c_jok = Context.new("/x", :get, headers: hv_ok)
+    t.check(if _ = (jr)(c_jok) { false } else { true }, "jwt_rule accepts Bearer")
+    hv_ws = HeadersView.empty()
+    hv_ws.set("authorization", "Basic xyz")
+    t.check(if e = (jr)(Context.new("/x", :get, headers: hv_ws)) { e.status == 401 } else { false }, "jwt_rule rejects wrong scheme")
+    hv_bad = HeadersView.empty()
+    hv_bad.set("authorization", "Bearer bad.tok.sig")
+    t.check(if e = (jr)(Context.new("/x", :get, headers: hv_bad)) { e.status == 401 } else { false }, "jwt_rule propagates verify error")
+
+    jr_noscheme = jwt_rule(sec, scheme: "", required: false)
+    hv_ns = HeadersView.empty()
+    hv_ns.set("authorization", tok)
+    t.check(if _ = (jr_noscheme)(Context.new("/x", :get, headers: hv_ns)) { false } else { true }, "jwt_rule empty scheme accepts raw token")
+    t.check(if _ = (jr_noscheme)(Context.new("/x", :get)) { false } else { true }, "jwt_rule optional allows missing")
+    nil
+  })
+
+  t.finish()
+}

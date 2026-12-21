@@ -1,0 +1,276 @@
+import alumna {
+  AnyData,
+  Context,
+  Method,
+  Op,
+  ParamsView,
+  Record,
+  Schema,
+  Service,
+  ServiceError,
+  SortKey,
+  SqliteService,
+  TypedCondition,
+  dig_str,
+  empty_record,
+  Result,
+  run_adapter_suite,
+}
+import alumna.service {
+  UniqueSpec,
+  any_eq,
+  check_unique_conflict,
+  cmp_any,
+  matches_condition,
+  paginate_and_project,
+  project_record,
+  sort_records,
+}
+import std.fs
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("service.av: Service.action, with_* overrides, cmp_any, any_eq, matches_condition, sort, project", () {
+    // Service.action across all 6 methods + default handler + all 405 arms
+    for m in [Method.find, Method.get, Method.create, Method.update, Method.patch, Method.remove] {
+      act = Service.action(on: m)
+      t.check(switch act.call_method(Context.new("/a", m)) { case ServiceError { false } else { true } }, "action allows ${m.to_s()}")
+      for other in [Method.find, Method.get, Method.create, Method.update, Method.patch, Method.remove] {
+        if other != m {
+          t.check(switch act.call_method(Context.new("/a", other)) { case e: ServiceError { e.status == 405 } else { false } }, "action 405 on ${other.to_s()}")
+        }
+      }
+    }
+    t.check(switch Service.action().call_method(Context.new("/a", :options)) { case ServiceError { false } else { true } }, "call_method :options")
+
+    // with_* overrides
+    base = Service.memory()
+      .with_find((_c: Context): Array(Record) | ServiceError { [["k": "f"]] })
+      .with_get((_c: Context): Record? | ServiceError { ["k": "g"] })
+      .with_create((_c: Context): Record | ServiceError { ["k": "c"] })
+      .with_update((_c: Context): Record | ServiceError { ["k": "u"] })
+      .with_patch((_c: Context): Record | ServiceError { ["k": "p"] })
+      .with_remove((_c: Context): Void | ServiceError { nil })
+    t.check(switch base.call_method(Context.new("/b", :find)) { case ServiceError { false } else { true } }, "with_find")
+    t.check(switch base.call_method(Context.new("/b", :get)) { case ServiceError { false } else { true } }, "with_get")
+    t.check(switch base.call_method(Context.new("/b", :create)) { case ServiceError { false } else { true } }, "with_create")
+    t.check(switch base.call_method(Context.new("/b", :update)) { case ServiceError { false } else { true } }, "with_update")
+    t.check(switch base.call_method(Context.new("/b", :patch)) { case ServiceError { false } else { true } }, "with_patch")
+    t.check(switch base.call_method(Context.new("/b", :remove)) { case ServiceError { false } else { true } }, "with_remove")
+
+    // cmp_any & any_eq across all types
+    t0 = time.from_unix(1700000000)
+    t.check_eq(cmp_any(nil, nil), 0, "cmp nil==nil")
+    t.check_eq(cmp_any(nil, true), -1, "cmp nil < bool")
+    t.check_eq(cmp_any(true, nil), 1, "cmp bool > nil")
+    t.check_eq(cmp_any(false, true), -1, "cmp false < true")
+    t.check_eq(cmp_any(true, false), 1, "cmp true > false")
+    t.check_eq(cmp_any(true, true), 0, "cmp true == true")
+    t.check_eq(cmp_any(1, 2), -1, "cmp int <")
+    t.check_eq(cmp_any(2, 1), 1, "cmp int >")
+    t.check_eq(cmp_any(2, 2), 0, "cmp int ==")
+    t.check_eq(cmp_any(1, 1.5), -1, "cmp int < float")
+    t.check_eq(cmp_any(2.5, 2), 1, "cmp float > int")
+    t.check_eq(cmp_any(2.0, 2), 0, "cmp float == int")
+    t.check_eq(cmp_any("a", "b"), -1, "cmp str <")
+    t.check_eq(cmp_any("b", "a"), 1, "cmp str >")
+    t.check_eq(cmp_any(t0, t0.iso()), 0, "cmp time == iso str")
+    t.check_eq(cmp_any("ab".bytes, "ac".bytes), -1, "cmp bytes byte <")
+    t.check_eq(cmp_any("ac".bytes, "ab".bytes), 1, "cmp bytes byte >")
+    t.check_eq(cmp_any("a".bytes, "ab".bytes), -1, "cmp bytes len <")
+    t.check_eq(cmp_any("ab".bytes, "a".bytes), 1, "cmp bytes len >")
+    t.check_eq(cmp_any("ab".bytes, "ab".bytes), 0, "cmp bytes ==")
+    t.check_eq(cmp_any([1], [2]), 0, "cmp array fallback 0")
+
+    t.check(!any_eq(1, "1"), "any_eq cross-type false")
+    t.check(any_eq([1, "a"], [1, "a"]) && !any_eq([1], [1, 2]) && !any_eq([1], [2]), "any_eq arrays")
+    t.check(any_eq(["a": 1, "n": nil], ["a": 1, "n": nil]) && !any_eq(["a": 1], ["a": 1, "b": 2]) && !any_eq(["a": 1], ["b": 1]) && !any_eq(["a": 1], ["a": 2]), "any_eq hashes")
+
+    // matches_condition across all ops on scalar & array fields
+    rec: Record = ["n": 10, "tags": ["a", "b"]]
+    t.check(matches_condition(rec, "n", TypedCondition { op: :eq, val: 10 }), "match eq")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :ne, val: 5 }), "match ne")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :gt, val: 5 }) && !matches_condition(rec, "n", TypedCondition { op: :gt, val: "5" }), "match gt + type mismatch")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :gte, val: 10 }), "match gte")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :lt, val: 20 }), "match lt")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :lte, val: 10 }), "match lte")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :in_op, val: [5, 10] }) && !matches_condition(rec, "n", TypedCondition { op: :in_op, val: [1, 2] }) && !matches_condition(rec, "n", TypedCondition { op: :in_op, val: "bad" }), "match in")
+    t.check(matches_condition(rec, "n", TypedCondition { op: :nin, val: [1, 2] }) && !matches_condition(rec, "n", TypedCondition { op: :nin, val: [10] }) && matches_condition(rec, "n", TypedCondition { op: :nin, val: "bad" }), "match nin")
+    t.check(matches_condition(rec, "tags", TypedCondition { op: :eq, val: "b" }) && !matches_condition(rec, "tags", TypedCondition { op: :eq, val: "z" }), "match array eq")
+    t.check(matches_condition(rec, "tags", TypedCondition { op: :ne, val: "z" }) && !matches_condition(rec, "tags", TypedCondition { op: :ne, val: "a" }), "match array ne")
+
+    // sort_records, project_record, paginate_and_project, check_unique_conflict
+    rows: Array(Record) = [["id": "1", "a": 2, "n": nil], ["id": "2", "a": 1, "n": nil], ["id": "3", "a": 1, "n": nil]]
+    sort_records(rows, [])
+    sort_records(rows, [SortKey { field: "a", dir: 1 }])
+    sort_records(rows, [SortKey { field: "a", dir: 1 }, SortKey { field: "id", dir: -1 }])
+    t.check_eq(paginate_and_project(rows, 0, nil, []).size, 3, "paginate limit nil returns all")
+    t.check_eq(paginate_and_project(rows, 10, nil, []).size, 0, "paginate start >= size")
+    p = project_record(rows[0], ["n"])
+    t.check(p.has("id") && p.has("n") && !p.has("a"), "project_record preserves id and nil field")
+
+    specs = [UniqueSpec.new(["k"], true)]
+    t.check(if _ = check_unique_conflict(specs, ["k": nil], ["k": "x"]) { false } else { true }, "unique nil cand")
+    t.check(if _ = check_unique_conflict(specs, ["k": "x"], ["k": nil]) { false } else { true }, "unique nil existing")
+    t.check_eq(check_unique_conflict(specs, ["k": "x"], ["k": "x"]) ?? "", "k", "unique conflict hit")
+    nil
+  })
+
+  t.test("service.av: MemoryService schemaless fast-paths, errors, and adapter suite", () {
+    ms = Service.memory()
+    // Missing id -> 400
+    t.check(switch ms.call_method(Context.new("/m", :get)) { case e: ServiceError { e.status == 400 } else { false } }, "mem get missing id 400")
+    t.check(switch ms.call_method(Context.new("/m", :update)) { case e: ServiceError { e.status == 400 } else { false } }, "mem update missing id 400")
+    t.check(switch ms.call_method(Context.new("/m", :patch)) { case e: ServiceError { e.status == 400 } else { false } }, "mem patch missing id 400")
+    t.check(switch ms.call_method(Context.new("/m", :remove)) { case e: ServiceError { e.status == 400 } else { false } }, "mem remove missing id 400")
+    // Not found -> 404
+    t.check(switch ms.call_method(Context.new("/m", :update, id: "999")) { case e: ServiceError { e.status == 404 } else { false } }, "mem update 404")
+    t.check(switch ms.call_method(Context.new("/m", :patch, id: "999")) { case e: ServiceError { e.status == 404 } else { false } }, "mem patch 404")
+    t.check(switch ms.call_method(Context.new("/m", :remove, id: "999")) { case e: ServiceError { e.status == 404 } else { false } }, "mem remove 404")
+    // NaN encode error -> 400
+    t.check(switch ms.call_method(Context.new("/m", :create, data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "mem create NaN 400")
+    // Schemaless create -> update -> patch (optimistic CAS with $unset & non-hash $unset & NaN) -> remove
+    cr = ms.call_method(Context.new("/m", :create, data: ["a": "1", "b": "2"])) else _ { panic("cr") }
+    id = if r = cr.record() { dig_str(r, "id") ?? "" } else { "" }
+    _ = ms.call_method(Context.new("/m", :update, id: id, data: ["a": "2", "b": "3"])) else _ { panic("upd") }
+    _ = ms.call_method(Context.new("/m", :patch, id: id, data: ["a": "3", "$unset": ["b": true, "id": true]])) else _ { panic("pat") }
+    _ = ms.call_method(Context.new("/m", :patch, id: id, data: ["$unset": "not-hash"])) else _ { panic("pat2") }
+    t.check(switch ms.call_method(Context.new("/m", :update, id: id, data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "mem update NaN 400")
+    t.check(switch ms.call_method(Context.new("/m", :patch, id: id, data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "mem patch NaN 400")
+    _ = ms.call_method(Context.new("/m", :remove, id: id)) else _ { panic("rem") }
+
+    // With unique specs: update 404 & duplicate 422, patch 404 & duplicate 422
+    sc_u = Schema.new().str("k", unique: true)
+    ms_u = Service.memory(schema: sc_u)
+    _ = ms_u.call_method(Context.new("/u", :create, data: ["k": "v1"])) else _ { panic("u1") }
+    _ = ms_u.call_method(Context.new("/u", :create, data: ["k": "v2"])) else _ { panic("u2") }
+    t.check(switch ms_u.call_method(Context.new("/u", :update, id: "999", data: ["k": "v3"])) { case e: ServiceError { e.status == 404 } else { false } }, "mem unique update 404")
+    t.check(switch ms_u.call_method(Context.new("/u", :update, id: "2", data: ["k": "v1"])) { case e: ServiceError { e.status == 422 } else { false } }, "mem unique update 422")
+    t.check(switch ms_u.call_method(Context.new("/u", :patch, id: "999", data: ["k": "v3"])) { case e: ServiceError { e.status == 404 } else { false } }, "mem unique patch 404")
+    t.check(switch ms_u.call_method(Context.new("/u", :patch, id: "2", data: ["k": "v1"])) { case e: ServiceError { e.status == 422 } else { false } }, "mem unique patch 422")
+    t.check(switch ms_u.call_method(Context.new("/u", :patch, id: "2", data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "mem unique patch NaN 400")
+
+    run_adapter_suite(t, "MemoryService", factory: (sc: Schema): Service { Service.memory(schema: sc) })
+    nil
+  })
+
+  t.test("sqlite.av: validation, WAL reader pool, pushdown, fallback, errors, and adapter suite", () {
+    // Invalid table names & invalid db_path
+    t.check(switch SqliteService.open(":memory:", table: "") { case e: ServiceError { e.status == 400 } else { false } }, "empty table rejected")
+    t.check(switch SqliteService.open(":memory:", table: "bad-name") { case e: ServiceError { e.status == 400 } else { false } }, "bad table char rejected")
+    t.check(switch SqliteService.open("/no_such_alumna_dir_xyz/test.db") { case e: ServiceError { e.status == 500 } else { false } }, "bad db_path -> 500")
+
+    // Schemaless sqlite: exercises can_pushdown_field/is_bool_field with nil schema + empty {} splice_json_id
+    sq_none = SqliteService.open(":memory:") else _ { panic("sq_none") }
+    sq_none.create_indexes() else _ { panic("idx none") }
+    _ = sq_none.to_service().call_method(Context.new("/n", :create, data: empty_record())) else _ { panic("empty create") }
+    _ = sq_none.to_service().call_method(Context.new("/n", :find, params: ParamsView.new([("a", "1")]))) else _ { panic("schemaless find") }
+    sq_none.close()
+
+    // :memory: (no reader pool -> exercises SqliteState.run_find & writer-path get)
+    sc = Schema.new()
+      .str("email", unique: true, indexed: true)
+      .int("age", unique: true, indexed: true)
+      .float("score", required: false, unique: true)
+      .bool("active", required: false)
+      .time("at", required: false)
+      .array_of("tags", :str, required: false)
+      .hash("meta", required: false)
+      .index(["email", "age"])
+      .index(["meta"], unique: true)
+      .index(["active", "at"], unique: true)
+
+    sq_mem = SqliteService.open(":memory:", schema: sc) else _ { panic("sq_mem") }
+    sq_mem.create_indexes() else _ { panic("idx") }
+    svc_m = sq_mem.to_service()
+
+    t0 = time.from_unix(1700000000)
+    _ = svc_m.call_method(Context.new("/s", :create, data: ["email": "a@b.co", "age": 10, "score": 1.5, "active": true, "at": t0, "tags": ["x"], "meta": ["m": 1]])) else _ { panic("c1") }
+    _ = svc_m.call_method(Context.new("/s", :create, data: ["email": "b@b.co", "age": 20, "score": 2.5, "active": false, "at": t0, "tags": ["y"]])) else _ { panic("c2") }
+    // Non-scalar unique conflict triggers fallback scan in check_unique (both nil existing & matching)
+    t.check(switch svc_m.call_method(Context.new("/s", :create, data: ["email": "c@b.co", "age": 30, "meta": ["m": 1]])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite fallback unique 422")
+    // Invalid json paths (.a, a..b, empty) fall back safely without SQL injection
+    _ = svc_m.call_method(Context.new("/s", :find, params: ParamsView.new([(".bad", "1"), ("a..b", "1"), ("", "1")]))) else _ { panic("bad paths") }
+
+    // Pushdown queries: eq, ne, gt, gte, lt, lte, in, nin, sort ASC/DESC, limit+offset, offset-only, select
+    q1 = ParamsView.new([
+      ("age[$gte]", "10"),
+      ("age[$lte]", "20"),
+      ("age[$gt]", "5"),
+      ("age[$lt]", "25"),
+      ("email[$ne]", "z@b.co"),
+      ("email[$in]", "a@b.co,b@b.co"),
+      ("email[$nin]", "z@b.co"),
+      ("score", "1.5"),
+      ("active", "true"),
+      ("at", t0.iso()),
+      ("$sort", "age:asc,email:desc"),
+      ("$limit", "5"),
+      ("$skip", "0"),
+      ("$select", "email"),
+    ])
+    t.check(switch svc_m.call_method(Context.new("/s", :find, params: q1)) { case res: Result { (res.records() ?? []).size == 1 } else { false } }, "sqlite full pushdown")
+
+    // Offset-only pushdown (no limit) + bool > fallback + non-pushable field (tags / id) + non-pushable sort
+    q_off = ParamsView.new([("$skip", "1")])
+    t.check(switch svc_m.call_method(Context.new("/s", :find, params: q_off)) { case res: Result { (res.records() ?? []).size == 1 } else { false } }, "sqlite offset-only pushdown")
+    q_fb = ParamsView.new([("active[$gt]", "false"), ("tags", "x"), ("$sort", "id:asc"), ("$limit", "2")])
+    t.check(switch svc_m.call_method(Context.new("/s", :find, params: q_fb)) { case ServiceError { false } else { true } }, "sqlite non-pushable fallback")
+
+    // Get / Update / Patch / Remove error paths (missing id, non-canonical id, 404, NaN, duplicate 422)
+    t.check(switch svc_m.call_method(Context.new("/s", :get)) { case e: ServiceError { e.status == 400 } else { false } }, "sqlite get missing id")
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "01")) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite get leading-zero id -> 404")
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "abc")) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite get non-digit id -> 404")
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "0")) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite get zero id -> 404")
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "1")) { case ServiceError { false } else { true } }, "sqlite writer-path get hit")
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "999")) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite writer-path get miss")
+    t.check(switch svc_m.call_method(Context.new("/s", :create, data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "sqlite create NaN 400")
+    t.check(switch svc_m.call_method(Context.new("/s", :update, id: "1", data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "sqlite update NaN 400")
+    t.check(switch svc_m.call_method(Context.new("/s", :patch, id: "1", data: ["x": 0.0 / 0.0])) { case e: ServiceError { e.status == 400 } else { false } }, "sqlite patch NaN 400")
+    t.check(switch svc_m.call_method(Context.new("/s", :update, id: "999", data: ["email": "x@b.co", "age": 1])) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite update 404")
+    t.check(switch svc_m.call_method(Context.new("/s", :update, id: "2", data: ["email": "a@b.co", "age": 20])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite update unique 422")
+    t.check(switch svc_m.call_method(Context.new("/s", :patch, id: "999", data: ["age": 2])) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite patch 404")
+    t.check(switch svc_m.call_method(Context.new("/s", :patch, id: "2", data: ["email": "a@b.co"])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite patch unique 422")
+    t.check(switch svc_m.call_method(Context.new("/s", :patch, id: "1", data: ["$unset": "bad", "score": nil])) { case ServiceError { false } else { true } }, "sqlite patch nil + non-hash unset")
+    t.check(switch svc_m.call_method(Context.new("/s", :remove, id: "999")) { case e: ServiceError { e.status == 404 } else { false } }, "sqlite remove 404")
+
+    // Operations after close() -> 500 "Database is closed"
+    sq_mem.close()
+    t.check(switch svc_m.call_method(Context.new("/s", :get, id: "1")) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite get after close -> 500")
+    t.check(switch svc_m.call_method(Context.new("/s", :create, data: ["email": "d@b.co", "age": 1])) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite create after close -> 500")
+    t.check(switch svc_m.call_method(Context.new("/s", :update, id: "1", data: ["email": "d@b.co", "age": 1])) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite update after close -> 500")
+    t.check(switch svc_m.call_method(Context.new("/s", :patch, id: "1", data: ["age": 2])) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite patch after close -> 500")
+    t.check(switch svc_m.call_method(Context.new("/s", :remove, id: "1")) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite remove after close -> 500")
+    t.check(switch sq_mem.create_indexes() { case e: ServiceError { e.status == 500 } else { false } }, "sqlite create_indexes after close -> 500")
+
+    // Named file DB with WAL reader pool (all scalar bind types on reader + after close) + run_adapter_suite
+    db_file = "/tmp/alumna_unit_sqlite_cov.db"
+    _ = fs.delete(db_file)
+    _ = fs.delete("${db_file}-wal")
+    _ = fs.delete("${db_file}-shm")
+    sq_r = SqliteService.open(db_file, table: "rtest", schema: sc, read_conns: 1) else _ { panic("sq_r") }
+    svc_r = sq_r.to_service()
+    _ = svc_r.call_method(Context.new("/r", :create, data: ["email": "r@b.co", "age": 10, "score": 1.5, "active": true, "at": t0])) else _ { panic("rc1") }
+    _ = svc_r.call_method(Context.new("/r", :find, params: q1)) else _ { panic("rf1") }
+    _ = svc_r.call_method(Context.new("/r", :get, id: "1")) else _ { panic("rg1") }
+    sq_r.close()
+    t.check(switch svc_r.call_method(Context.new("/r", :find)) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite reader find after close -> 500")
+    t.check(switch svc_r.call_method(Context.new("/r", :get, id: "1")) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite reader get after close -> 500")
+    _ = fs.delete(db_file)
+    _ = fs.delete("${db_file}-wal")
+    _ = fs.delete("${db_file}-shm")
+    run_adapter_suite(t, "SqliteService", factory: (sc2: Schema): Service {
+      sq = SqliteService.open(db_file, table: "users", schema: sc2, read_conns: 20) else _ { panic("open file db") }
+      sq.to_service()
+    })
+    _ = fs.delete(db_file)
+    _ = fs.delete("${db_file}-wal")
+    _ = fs.delete("${db_file}-shm")
+    nil
+  })
+
+  t.finish()
+}

@@ -1,0 +1,261 @@
+import alumna {
+  AnyData,
+  CustomFormat,
+  FieldType,
+  Method,
+  Op,
+  Query,
+  Record,
+  Schema,
+  ServiceError,
+  TypedCondition,
+  matches_type,
+}
+import std.testing
+import std.time
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("schema.av: Method, FieldType, defaults, indexes, find_field, and full validation", () {
+    // Method helpers across all 7 variants
+    t.check(Method.find.is_read() && Method.get.is_read() && !Method.create.is_read(), "Method.is_read")
+    t.check(Method.create.is_write() && Method.update.is_write() && Method.patch.is_write() && !Method.remove.is_write(), "Method.is_write")
+    t.check(Method.create.is_mutate() && Method.update.is_mutate() && Method.patch.is_mutate() && Method.remove.is_mutate() && !Method.options.is_mutate(), "Method.is_mutate")
+    t.check_eq(Method.find.to_s(), "find", "Method.find.to_s")
+    t.check_eq(Method.get.to_s(), "get", "Method.get.to_s")
+    t.check_eq(Method.create.to_s(), "create", "Method.create.to_s")
+    t.check_eq(Method.update.to_s(), "update", "Method.update.to_s")
+    t.check_eq(Method.patch.to_s(), "patch", "Method.patch.to_s")
+    t.check_eq(Method.remove.to_s(), "remove", "Method.remove.to_s")
+    t.check_eq(Method.options.to_s(), "options", "Method.options.to_s")
+
+    // FieldType.label across all 9 variants
+    t.check_eq(FieldType.str.label(), "String", "label str")
+    t.check_eq(FieldType.int.label(), "Int", "label int")
+    t.check_eq(FieldType.float.label(), "Float64", "label float")
+    t.check_eq(FieldType.bool.label(), "Bool", "label bool")
+    t.check_eq(FieldType.time.label(), "Time", "label time")
+    t.check_eq(FieldType.bytes.label(), "Bytes", "label bytes")
+    t.check_eq(FieldType.any.label(), "Any", "label any")
+    t.check_eq(FieldType.hash.label(), "Hash", "label hash")
+    t.check_eq(FieldType.array.label(), "Array", "label array")
+
+    // matches_type coverage for all 9 kinds (valid & invalid + NaN float + int-as-float)
+    t0 = time.from_unix(1700000000)
+    t.check(matches_type(nil, :any), "matches_type any")
+    t.check(matches_type("a", :str) && !matches_type(1, :str), "matches_type str")
+    t.check(matches_type(1, :int) && !matches_type("a", :int), "matches_type int")
+    t.check(matches_type(1.5, :float) && matches_type(1, :float) && !matches_type(0.0 / 0.0, :float) && !matches_type("a", :float), "matches_type float")
+    t.check(matches_type(true, :bool) && !matches_type(1, :bool), "matches_type bool")
+    t.check(matches_type(t0, :time) && !matches_type("x", :time), "matches_type time")
+    t.check(matches_type("x".bytes, :bytes) && !matches_type("x", :bytes), "matches_type bytes")
+    t.check(matches_type(["k": 1], :hash) && !matches_type(1, :hash), "matches_type hash")
+    t.check(matches_type([1], :array) && !matches_type(1, :array), "matches_type array")
+
+    // Sub-schema with unique/indexed fields, plus static & dynamic defaults of every type
+    sub = Schema.new()
+      .str("city", unique: true, indexed: true)
+      .int("zip", required: false)
+
+    cf = CustomFormat.new("starts_ok", (s: String): Bool { s.starts_with("ok") }, "must start with ok")
+
+    sc = Schema.new()
+      .str("name", min_length: 2, max_length: 5, one_of: ["ok1", "ok2", "éé"], pattern: "^(ok|é)", format: :none, custom_format: cf)
+      .str("email", required: false, format: :email)
+      .int("age", required: false, min: 1.0, max: 10.0, default: 5)
+      .float("score", required: false, min: 0.5, max: 9.5, default: 2.5)
+      .bool("flag", required: false, default: true)
+      .time("at", required: false, default: t0)
+      .bytes("raw", required: false, default: "ab".bytes)
+      .any("extra", required: false, nullable: true, default: "x")
+      .hash("addr", sub: sub, required: false, default: ["city": "NYC"])
+      .array_of("tags", :str, required: false, min_length: 1, max_length: 3, default: ["a"])
+      .array_of("times", :time, required: false)
+      .array_of("blobs", :bytes, required: false)
+      .array_schema("items", sub, required: false, min_length: 1, max_length: 2)
+      .str("ro", required: false, read_only: true, default_fn: (): AnyData { "gen" })
+      .str("req_create", required_on: [:create])
+      .str("req_upd", required_on: [:update])
+      .index("age")
+      .index(["name", "age"], unique: true, partial: true)
+
+    t.check(sc.unique_fields.size == 1 && sc.indexed_fields.size == 1, "nested collect_index_paths")
+    t.check_eq(sc.indexes.size, 2, "single and compound index")
+
+    // find_field: top-level, nested, bracketed, missing sub_schema, missing field
+    t.check(if _ = sc.find_field("addr.city") { true } else { false }, "find_field nested")
+    t.check(if _ = sc.find_field("items[0].city") { true } else { false }, "find_field bracket strip")
+    t.check(if _ = sc.find_field("name.sub") { false } else { true }, "find_field missing sub_schema")
+    t.check(if _ = sc.find_field("nope") { false } else { true }, "find_field missing")
+
+    // FieldDescriptor.is_required_for & blocks_unset
+    fd_rc = sc.field_by_name("req_create") ?? panic("fd_rc")
+    t.check(fd_rc.is_required_for(:create) && !fd_rc.is_required_for(:update) && !fd_rc.blocks_unset(), "required_on create")
+    fd_ru = sc.field_by_name("req_upd") ?? panic("fd_ru")
+    t.check(fd_ru.is_required_for(:update) && fd_ru.blocks_unset(), "required_on update blocks_unset")
+    fd_name = sc.field_by_name("name") ?? panic("fd_name")
+    t.check(!fd_name.is_required_for(:patch) && fd_name.blocks_unset(), "default required on patch & blocks_unset")
+
+    // Valid create: exercises all default_fn decoders (int, float, bool, time, bytes, str, hash, array, read_only dyn)
+    d_ok: Record = ["name": "ok1", "req_create": "yes"]
+    errs_ok = sc.validate(d_ok, :create)
+    t.check_eq(errs_ok.size, 0, "valid create injects defaults")
+    t.check(d_ok.has("ro") && d_ok.has("age") && d_ok.has("score") && d_ok.has("flag") && d_ok.has("at") && d_ok.has("raw") && d_ok.has("addr") && d_ok.has("tags"), "all defaults injected")
+
+    // Wire coercions on create (:time ISO, :bytes int-array, array_of :time & :bytes, nullable nil)
+    d_coerce: Record = [
+      "name": "ok2",
+      "req_create": "yes",
+      "at": "2024-01-01T00:00:00Z",
+      "raw": [65, 66],
+      "extra": nil,
+      "times": ["2024-01-01T00:00:00Z"],
+      "blobs": [[67, 68]],
+      "items": [["city": "LA"]],
+    ]
+    t.check_eq(sc.validate(d_coerce, :create).size, 0, "wire coercions succeed")
+
+    // Validation error paths: unknown field, read_only write, null on non-nullable, bad coercions,
+    // string min/max/one_of/pattern/format/custom_format, int min/max, float min/max,
+    // hash sub_schema, array min/max/sub_schema non-hash/element_type mismatch
+    d_bad: Record = [
+      "unknown_k": 1,
+      "ro": "tamper",
+      "name": "x",
+      "email": "not-an-email",
+      "age": 99,
+      "score": 0.1,
+      "at": "not-a-time",
+      "raw": [300],
+      "addr": ["city": 123],
+      "tags": [],
+      "times": ["bad-time"],
+      "blobs": [["not-int"]],
+      "items": ["not-a-hash", ["city": "A"], ["city": "B"]],
+    ]
+    e_bad = sc.validate(d_bad, :create)
+    t.check(e_bad.size >= 12, "many validation errors collected")
+
+    d_bad2: Record = [
+      "name": "toolongstring",
+      "req_create": nil,
+      "age": 0,
+      "score": 99.0,
+      "raw": [-1],
+      "tags": ["a", "b", "c", "d"],
+    ]
+    e_bad2 = sc.validate(d_bad2, :create)
+    t.check(e_bad2.size >= 6, "upper/lower bounds and nullability errors")
+
+    // Validate :patch with $unset (valid, read_only, required, unknown strict, non-hash, nil) and sub_schema/items on patch
+    p_bad: Record = [
+      "$unset": ["ro": true, "name": true, "ghost": true, "age": true],
+      "addr": ["city": "SF"],
+      "items": [["city": "SF"]],
+    ]
+    e_patch = sc.validate(p_bad, :patch)
+    t.check_eq(e_patch.size, 3, "patch $unset catches ro, required, and unknown")
+    t.check_eq(sc.validate(["$unset": "bad"], :patch).size, 1, "patch $unset non-hash")
+    t.check_eq(sc.validate(["$unset": nil], :patch).size, 1, "patch $unset nil")
+
+    // Non-strict schema allows unknown fields and unknown $unset keys; read_only on :get ignored
+    sc_loose = Schema.new(strict: false).str("a", required: false, read_only: true)
+    t.check_eq(sc_loose.validate(["extra": 1, "$unset": ["ghost": true]], :patch).size, 0, "non-strict allows unknown")
+    t.check_eq(sc_loose.validate(["a": "ok"], :get).size, 0, "read_only allowed on :get")
+    nil
+  })
+
+  t.test("query.av: Op, parse, limits, typed_filters, and fingerprint", () {
+    t.check_eq(Op.eq.to_s(), "$eq", "Op.eq")
+    t.check_eq(Op.ne.to_s(), "$ne", "Op.ne")
+    t.check_eq(Op.gt.to_s(), "$gt", "Op.gt")
+    t.check_eq(Op.gte.to_s(), "$gte", "Op.gte")
+    t.check_eq(Op.lt.to_s(), "$lt", "Op.lt")
+    t.check_eq(Op.lte.to_s(), "$lte", "Op.lte")
+    t.check_eq(Op.in_op.to_s(), "$in", "Op.in_op")
+    t.check_eq(Op.nin.to_s(), "$nin", "Op.nin")
+
+    // Parse all bracket ops, sort variants, select, unknown $ param, non-op bracket
+    q = Query.parse([
+      ("a[$eq]", "1"),
+      ("a[$ne]", "2"),
+      ("a[$gt]", "3"),
+      ("a[$gte]", "4"),
+      ("a[$lt]", "5"),
+      ("a[$lte]", "6"),
+      ("a[$in]", "1,2"),
+      ("a[$nin]", "3,4"),
+      ("weird[foo]", "bar"),
+      ("$limit", "20"),
+      ("$skip", "5"),
+      ("$sort", "a:desc, ,b:-1,c:asc,d:1,e"),
+      ("$select", "a, ,b"),
+      ("$unknown", "ignored"),
+    ])
+    t.check(if _ = q.parse_error { false } else { true }, "valid query has no parse_error")
+    t.check_eq(q.sort.size, 5, "5 sort keys parsed")
+    t.check_eq(q.select.size, 2, "2 select fields parsed")
+
+    // Fingerprint determinism
+    fp1 = q.fingerprint()
+    fp2 = q.fingerprint()
+    t.check(fp1.size == 64 && fp1 == fp2, "fingerprint deterministic 64-hex")
+
+    // apply_limit_caps branches
+    q_def = Query.parse([])
+    q_def.apply_limit_caps(10, 50)
+    t.check_eq(q_def.limit ?? -1, 10, "default_limit applied")
+    q_max_only = Query.parse([])
+    q_max_only.apply_limit_caps(nil, 25)
+    t.check_eq(q_max_only.limit ?? -1, 25, "max_limit applied when no default")
+    q_clamp = Query.parse([("$limit", "100")])
+    q_clamp.apply_limit_caps(10, 25)
+    t.check_eq(q_clamp.limit ?? -1, 25, "limit clamped to max_limit")
+
+    // Parse error cases (including preserving first error on subsequent bad params)
+    t.check(if _ = Query.parse([("$limit", "-1"), ("$limit", "abc")]).parse_error { true } else { false }, "negative $limit")
+    t.check(if _ = Query.parse([("$limit", "abc"), ("$skip", "-1")]).parse_error { true } else { false }, "invalid $limit")
+    t.check(if _ = Query.parse([("$skip", "-1"), ("$skip", "abc")]).parse_error { true } else { false }, "negative $skip")
+    t.check(if _ = Query.parse([("$skip", "abc"), ("$sort", ":asc")]).parse_error { true } else { false }, "invalid $skip")
+    t.check(if _ = Query.parse([("$sort", ":asc"), ("$sort", "a:bad")]).parse_error { true } else { false }, "empty sort field")
+    t.check(if _ = Query.parse([("$sort", "a:bad"), ("$limit", "-1")]).parse_error { true } else { false }, "invalid sort dir")
+
+    // typed_filters: parse_error propagation, all 5 scalar types in both single and $in/$nin, plus array_of
+    q_err = Query.parse([("$limit", "bad")])
+    t.check(switch q_err.typed_filters(nil) { case ServiceError { true } else { false } }, "typed_filters propagates parse_error")
+
+    sc = Schema.new()
+      .str("s")
+      .int("i")
+      .float("f")
+      .bool("b")
+      .time("t")
+      .array_of("tags", :int)
+
+    q_typed = Query.parse([
+      ("s", "hi"),
+      ("i", "42"),
+      ("f", "3.5"),
+      ("b", "true"),
+      ("b[$ne]", "false"),
+      ("t", "2024-01-01T00:00:00Z"),
+      ("tags[$in]", "1,2"),
+      ("s[$in]", "a,b"),
+      ("f[$in]", "1.5,2.5"),
+      ("b[$in]", "true,false"),
+      ("t[$nin]", "2024-01-01T00:00:00Z"),
+    ])
+    t.check(switch q_typed.typed_filters(sc) { case h: Hash(String, Array(TypedCondition)) { h.size == 6 } else { false } }, "typed_filters coerces all types")
+
+    // Coercion errors (single & $in) for int, float, bool, time
+    t.check(switch Query.parse([("i", "bad")]).typed_filters(sc) { case ServiceError { true } else { false } }, "bad int filter")
+    t.check(switch Query.parse([("f", "bad")]).typed_filters(sc) { case ServiceError { true } else { false } }, "bad float filter")
+    t.check(switch Query.parse([("b", "maybe")]).typed_filters(sc) { case ServiceError { true } else { false } }, "bad bool filter")
+    t.check(switch Query.parse([("t", "bad")]).typed_filters(sc) { case ServiceError { true } else { false } }, "bad time filter")
+    t.check(switch Query.parse([("i[$in]", "1,bad")]).typed_filters(sc) { case ServiceError { true } else { false } }, "bad $in int filter")
+    nil
+  })
+
+  t.finish()
+}

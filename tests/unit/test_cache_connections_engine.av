@@ -1,0 +1,242 @@
+import alumna {
+  Cache,
+  Connections,
+  Context,
+  MemoryCache,
+  MemoryConnections,
+  Method,
+  PushSocket,
+  Rule,
+  RuleSet,
+  Scope,
+  ServiceError,
+  StoreError,
+}
+import alumna.engine {
+  compile_pipelines,
+  method_index,
+  run_before,
+  run_errors,
+  run_phase,
+}
+import std.sync
+import std.testing
+import std.time
+
+class RecLog {
+  pub texts: Array(String) = []
+  pub bytes_lens: Array(Int) = []
+  pub closed: Int = 0
+
+  pub fn initialize {
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("cache.av: Cache, MemoryCache TTL, prune, eviction, set_nx, incr", () {
+    // Cache.memory() wrapper + default constructor clamps <= 0 params
+    c_def = Cache.memory(cleanup_every: 0, max_entries: 0)
+    c_def.set("k", "v".bytes, time.Duration.seconds(10)) else _ { panic("set") }
+    t.check(switch c_def.get("k") { case b: Bytes { b.size == 1 } else { false } }, "Cache.memory get/set")
+    nx1 = c_def.set_nx("k", "v2".bytes, time.Duration.seconds(10)) else _ { panic("nx1") }
+    t.check(!nx1, "Cache.memory set_nx false")
+    inc1 = c_def.incr("cnt") else _ { panic("inc1") }
+    t.check_eq(inc1, 1, "Cache.memory incr")
+    c_def.delete("k") else _ { panic("del") }
+    t.check(switch c_def.get("k") { case nil { true } else { false } }, "Cache.memory delete")
+
+    // Non-positive TTL errors + huge TTL clamping (> 100 years)
+    mc = MemoryCache.new(cleanup_every: 2, max_entries: 2)
+    t.check(switch mc.set("x", "1".bytes, time.Duration.millis(0)) { case StoreError { true } else { false } }, "set rejects 0 ttl")
+    t.check(switch mc.set_nx("x", "1".bytes, time.Duration.millis(-5)) { case StoreError { true } else { false } }, "set_nx rejects negative ttl")
+    mc.set("huge", "1".bytes, time.Duration.millis(4000000000000)) else _ { panic("huge") }
+    t.check(switch mc.get("huge") { case Bytes { true } else { false } }, "huge ttl clamped and stored")
+    mc.delete("huge") else _ { panic("del huge") }
+
+    // Expiration on get, periodic prune, evict_one_expirable, and evict_one_any
+    mc.set("exp1", "a".bytes, time.Duration.millis(5)) else _ { panic("exp1") }
+    time.sleep(time.Duration.millis(15))
+    t.check(switch mc.get("exp1") { case nil { true } else { false } }, "expired key deleted on get")
+
+    // Fill with 2 expirable entries -> set 3rd triggers prune + evict_one_expirable
+    mc.set("a", "1".bytes, time.Duration.seconds(60)) else _ { panic("a") }
+    mc.set("b", "2".bytes, time.Duration.seconds(60)) else _ { panic("b") }
+    mc.set("c", "3".bytes, time.Duration.seconds(60)) else _ { panic("c") }
+    t.check(switch mc.get("c") { case Bytes { true } else { false } }, "set evicted expirable entry")
+
+    // set_nx on expired key succeeds; set_nx when full triggers prune + evict_one_expirable
+    mc2 = MemoryCache.new(cleanup_every: 1, max_entries: 2)
+    mc2.set("e1", "1".bytes, time.Duration.millis(5)) else _ { panic("e1") }
+    time.sleep(time.Duration.millis(15))
+    r_nx1 = mc2.set_nx("e1", "2".bytes, time.Duration.seconds(60)) else _ { panic("r_nx1") }
+    r_nx2 = mc2.set_nx("e2", "2".bytes, time.Duration.seconds(60)) else _ { panic("r_nx2") }
+    r_nx3 = mc2.set_nx("e3", "3".bytes, time.Duration.seconds(60)) else _ { panic("r_nx3") }
+    t.check(r_nx1, "set_nx overwrites expired key")
+    t.check(r_nx2, "set_nx 2nd key")
+    t.check(r_nx3, "set_nx 3rd key evicts expirable")
+
+    // Non-expirable entries via incr -> triggers evict_one_any in set, set_nx, and incr
+    mc3 = MemoryCache.new(cleanup_every: 10, max_entries: 2)
+    i1 = mc3.incr("n1") else _ { panic("i1") }
+    i2 = mc3.incr("n1") else _ { panic("i2") }
+    i3 = mc3.incr("n2") else _ { panic("i3") }
+    t.check_eq(i1, 1, "incr n1 -> 1")
+    t.check_eq(i2, 2, "incr n1 -> 2")
+    t.check_eq(i3, 1, "incr n2 -> 1")
+    // Full with non-expirable keys: incr n3 triggers evict_one_any
+    i4 = mc3.incr("n3") else _ { panic("i4") }
+    t.check_eq(i4, 1, "incr n3 evicts non-expirable")
+    // Full with non-expirable keys: set triggers evict_one_any
+    mc3.set("s1", "v".bytes, time.Duration.seconds(60)) else _ { panic("s1") }
+    // Full with 1 non-expirable + 1 expirable: incr triggers evict_one_expirable
+    i5 = mc3.incr("n4") else _ { panic("i5") }
+    t.check_eq(i5, 1, "incr n4 evicts expirable")
+    // Full with 2 non-expirable: set_nx triggers evict_one_any
+    r_nx4 = mc3.set_nx("nx1", "v".bytes, time.Duration.seconds(60)) else _ { panic("r_nx4") }
+    t.check(r_nx4, "set_nx evicts non-expirable")
+    nil
+  })
+
+  t.test("connections.av: PushSocket, Connections, MemoryConnections topic & lifecycle", () {
+    log = sync.Mutex(RecLog).new(RecLog.new())
+    make_sock = (tag: String): PushSocket {
+      PushSocket.new(
+        (p: String) { log.with (l) { l.texts.push("${tag}:${p}") } },
+        (b: Bytes) { log.with (l) { l.bytes_lens.push(b.size) } },
+        () { log.with (l) { l.closed = l.closed + 1 } }
+      )
+    }
+
+    conns = Connections.memory()
+    conns.register("c1", make_sock("c1"))
+    conns.register("c2", make_sock("c2"))
+    t.check_eq(conns.count(), 2, "count == 2")
+
+    // watch on unregistered id is no-op; duplicate watch is idempotent
+    conns.watch("ghost", "t1")
+    conns.watch("c1", "t1")
+    conns.watch("c1", "t1")
+    conns.watch("c1", "t2")
+    conns.watch("c2", "t1")
+
+    t.check(conns.send("c1", "hi"), "send hit")
+    t.check(!conns.send("ghost", "hi"), "send miss")
+    t.check(conns.send_bytes("c1", "abc".bytes), "send_bytes hit")
+    t.check(!conns.send_bytes("ghost", "abc".bytes), "send_bytes miss")
+    t.check_eq(conns.send_topic("t1", "evt"), 2, "send_topic 2 members")
+    t.check_eq(conns.send_topic("empty", "evt"), 0, "send_topic empty")
+
+    // unwatch keeping remaining members vs deleting empty topic/conn_topics
+    conns.unwatch("c1", "t1")
+    t.check_eq(conns.send_topic("t1", "evt2"), 1, "c1 unwatched t1, c2 remains")
+    conns.unwatch("c1", "t2")
+    t.check_eq(conns.send_topic("t2", "evt3"), 0, "t2 deleted when empty")
+
+    // unregister removes from remaining topics (both keeping others and deleting empty)
+    conns.watch("c1", "t1")
+    conns.unregister("c1")
+    t.check_eq(conns.send_topic("t1", "evt4"), 1, "unregister c1 keeps c2")
+    conns.unregister("c2")
+    t.check_eq(conns.send_topic("t1", "evt5"), 0, "unregister c2 empties t1")
+
+    // close_all closes every registered socket and clears state
+    conns.register("c3", make_sock("c3"))
+    conns.close_all()
+    t.check_eq(conns.count(), 0, "close_all clears sockets")
+    t.check_eq(log.with (l): Int { l.closed }, 1, "close_all invokes socket.close()")
+    t.check(log.with (l): Bool { l.texts.size >= 5 && l.bytes_lens.size == 1 }, "PushSocket callbacks fired")
+    nil
+  })
+
+  t.test("engine.av: method_index, all scopes, RuleSet, compile_pipelines, runners", () {
+    t.check_eq(method_index(:find), 0, "idx find")
+    t.check_eq(method_index(:get), 1, "idx get")
+    t.check_eq(method_index(:create), 2, "idx create")
+    t.check_eq(method_index(:update), 3, "idx update")
+    t.check_eq(method_index(:patch), 4, "idx patch")
+    t.check_eq(method_index(:remove), 5, "idx remove")
+    t.check_eq(method_index(:options), 6, "idx options")
+
+    noop: Rule = (_c: Context): ServiceError? { nil }
+    app_rs = RuleSet.new()
+      .before(noop, on: :all)
+      .before_all([noop], on: [:read, :write, :mutate, :find, :get, :create, :update, :patch, :remove, :options])
+      .after(noop, on: :read)
+      .after_all([noop], on: :write)
+      .after_commit(noop, on: :mutate)
+      .after_commit_all([noop], on: :create)
+      .on_error(noop, on: :all)
+      .on_error_all([noop], on: :get)
+
+    svc_rs = RuleSet.new()
+      .before((c: Context): ServiceError? {
+        if c.store.has("short") {
+          c.set_record(["short": true])
+          return nil
+        }
+        if c.store.has("svc_fail") {
+          return ServiceError.forbidden("svc")
+        }
+        nil
+      }, on: :create)
+      .before(noop, on: :create)
+      .after((c: Context): ServiceError? {
+        if c.store.has("after_fail") { return ServiceError.internal("aft") }
+        nil
+      }, on: :create)
+      .on_error((c: Context): ServiceError? {
+        if c.store.has("replace_err") { return ServiceError.bad_request("replaced") }
+        nil
+      }, on: :create)
+
+    app_rs2 = RuleSet.new()
+      .before((c: Context): ServiceError? {
+        if c.store.has("app_fail") { return ServiceError.unauthorized("app") }
+        nil
+      }, on: :create)
+
+    pipes = compile_pipelines(app_rs, svc_rs)
+    t.check(pipes.for_method(:options).before_rules.size >= 1, "options scope compiled")
+
+    pipes2 = compile_pipelines(app_rs2, svc_rs)
+    p = pipes2.for_method(:create)
+
+    // Normal run_before
+    c_ok = Context.new("/x", :create)
+    t.check(run_before(p, c_ok).ok, "run_before ok")
+
+    // Short-circuit via ctx.result_set
+    c_short = Context.new("/x", :create)
+    c_short.store["short"] = true
+    t.check(run_before(p, c_short).ok && c_short.result_set, "run_before short-circuits on result_set")
+
+    // Stop in app before
+    c_app = Context.new("/x", :create)
+    c_app.store["app_fail"] = true
+    o_app = run_before(p, c_app)
+    t.check(!o_app.ok && o_app.stopped_in_app, "run_before stopped_in_app")
+
+    // Stop in svc before
+    c_svc = Context.new("/x", :create)
+    c_svc.store["svc_fail"] = true
+    o_svc = run_before(p, c_svc)
+    t.check(!o_svc.ok && !o_svc.stopped_in_app, "run_before stopped in svc")
+
+    // run_phase ok & error
+    t.check(run_phase(p.after_rules, c_ok, :after), "run_phase ok")
+    c_aft = Context.new("/x", :create)
+    c_aft.store["after_fail"] = true
+    t.check(!run_phase(p.after_rules, c_aft, :after), "run_phase error")
+
+    // run_errors replaces error when rule returns new ServiceError
+    c_err = Context.new("/x", :create)
+    c_err.store["replace_err"] = true
+    run_errors(p, c_err, 0)
+    t.check(if e = c_err.error { e.status == 400 } else { false }, "run_errors replaces error")
+    nil
+  })
+
+  t.finish()
+}

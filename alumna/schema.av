@@ -170,7 +170,6 @@ fn make_default_fn(static_val: AnyData?, dyn_fn: (fn(): AnyData)?): (fn(): AnyDa
           case n: Int { n }
           case f: Float64 { f }
           case s: String { s }
-          case t: time.Time { t }
           case bs: Bytes { bs }
           case a: Array(AnyData) { a }
           case h: Hash(String, AnyData) { h }

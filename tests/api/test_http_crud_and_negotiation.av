@@ -1,0 +1,210 @@
+import alumna {
+  App,
+  AppClient,
+  Context,
+  CustomFormat,
+  Record,
+  Schema,
+  Service,
+  ServiceConfig,
+  ServiceError,
+  dig_int,
+  dig_str,
+  timestamp,
+}
+import alumna.msgpack
+import std.fs
+import std.http
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("HTTP REST CRUD, query operators, sorting, pagination, $select, and $unset", () {
+    sc = Schema.new()
+      .str("email", format: :email, unique: true)
+      .str("name", min_length: 2, max_length: 30)
+      .str("role", one_of: ["user", "admin"], default: "user", required: false)
+      .int("age", min: 0.0, max: 150.0, indexed: true)
+      .float("score", required: false, min: 0.0)
+      .bool("active", required: false, default: true)
+      .time("created_at", required: false, read_only: true)
+      .bytes("sig", required: false)
+      .array_of("tags", :str, required: false, max_length: 5)
+      .str("org", required: false)
+      .str("slug", required: false)
+      .index(["org", "slug"], unique: true, partial: true)
+
+    app = App.new()
+      .max_body_size(4096)
+      .default_query_limit(10)
+      .max_query_limit(50)
+      .memory("/users", schema: sc, setup: (s: ServiceConfig) {
+        // Explicit validate() before timestamp() so read_only created_at is injected after validation
+        _ = s.validate(on: :write)
+          .before(timestamp(["created_at"]), on: :create)
+      })
+
+    c = AppClient.from_app(app) else _ { panic("from_app") }
+
+    // Create 3 users (exercises defaults, wire coercion for :bytes, UTF-8 length)
+    r1 = c.post("/users", ["email": "alice@example.com", "name": "Alice", "age": 30, "score": 9.5, "tags": ["go", "av"], "sig": [65, 66], "org": "acme", "slug": "a"])
+    t.check_eq(r1.status(), 201, "POST /users -> 201")
+    u1 = r1.json_record() else _ { panic("u1") }
+    id1 = dig_str(u1, "id") ?? ""
+    t.check_eq(dig_str(u1, "role") ?? "", "user", "default role injected")
+    t.check(u1.has("created_at"), "timestamp injected after explicit validate")
+
+    r2 = c.post("/users", ["email": "bob@example.com", "name": "Bob", "age": 25, "role": "admin", "score": 7.0, "tags": ["rs"]])
+    t.check_eq(r2.status(), 201, "POST user 2 -> 201")
+    r3 = c.post("/users", ["email": "carol@example.com", "name": "Carol", "age": 40, "score": 8.0, "tags": ["av"]])
+    t.check_eq(r3.status(), 201, "POST user 3 -> 201")
+
+    // Validation & unique 422 errors (including url, uuid, object_id, pattern, nested hash & array_schema)
+    t.check_eq(c.post("/users", ["email": "bad-email", "name": "A", "age": -1]).status(), 422, "invalid schema -> 422")
+    t.check_eq(c.post("/users", ["email": "alice@example.com", "name": "Dup", "age": 20]).status(), 422, "duplicate unique email -> 422")
+    t.check_eq(c.post("/users", ["email": "d@example.com", "name": "Dup2", "age": 20, "org": "acme", "slug": "a"]).status(), 422, "duplicate compound unique -> 422")
+    t.check_eq(c.post("/users", ["email": "e@example.com", "name": "BadRO", "age": 20, "created_at": "2024-01-01T00:00:00Z"]).status(), 422, "read_only field on create -> 422")
+
+    // Rich schema formats + nested hash + array_schema + pattern + redirect over HTTP
+    sub_item = Schema.new().str("label", min_length: 1)
+    rich_sc = Schema.new()
+      .str("site", format: :url)
+      .str("uid", format: :uuid)
+      .str("oid", format: :object_id)
+      .str("code", pattern: "^[A-Z]{3}$")
+      .time("when")
+      .hash("meta", sub: sub_item)
+      .array_schema("items", sub_item, min_length: 1)
+    app_rich = App.new()
+      .memory("/rich", schema: rich_sc)
+      .action("/go", on: :find, handler: (ctx: Context): Record | ServiceError {
+        ctx.http.location = "/rich"
+        ["ok": true]
+      })
+    c_rich = AppClient.from_app(app_rich) else _ { panic("rich") }
+    t.check_eq(c_rich.post("/rich", [
+      "site": "https://avant-lang.org/docs",
+      "uid": "550e8400-e29b-41d4-a716-446655440000",
+      "oid": "507f1f77bcf86cd799439011",
+      "code": "ABC",
+      "when": "2024-05-01T12:00:00Z",
+      "meta": ["label": "m1"],
+      "items": [["label": "i1"]],
+    ]).status(), 201, "rich schema HTTP POST -> 201")
+    t.check_eq(c_rich.post("/rich", [
+      "site": "ftp://bad",
+      "uid": "not-uuid",
+      "oid": "short",
+      "code": "123",
+      "when": "bad",
+      "meta": ["label": ""],
+      "items": [],
+    ]).status(), 422, "rich schema invalid formats -> 422")
+    t.check_eq(c_rich.get("/go").status(), 302, "HTTP redirect via ctx.http.location -> 302")
+
+    // Find with operators ($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin), sort, limit, skip, select, and bad query -> 400
+    list_r = c.get("/users?age[$gte]=25&age[$lte]=40&age[$gt]=20&age[$lt]=45&role[$ne]=admin&role[$in]=user,mod&role[$nin]=guest&tags=av&$sort=age:-1&$skip=0&$limit=5&$select=email,age")
+    t.check_eq(list_r.status(), 200, "GET /users filtered -> 200")
+    recs = list_r.json_records() else _ { panic("recs") }
+    t.check(recs.size == 2 && !recs[0].has("name"), "filter + sort + select")
+    t.check_eq(c.get("/users?$limit=-5").status(), 400, "negative $limit -> 400")
+    t.check_eq(c.get("/users?$sort=:bad").status(), 400, "malformed $sort -> 400")
+
+    // GET by id, PUT, PATCH + $unset, DELETE, 404, 405, 400, 413
+    t.check_eq(c.get("/users/${id1}").status(), 200, "GET /users/:id -> 200")
+    t.check_eq(c.get("/users/999").status(), 404, "GET unknown id -> 404")
+
+    put_r = c.put("/users/${id1}", ["email": "alice2@example.com", "name": "Alice2", "age": 31])
+    t.check_eq(put_r.status(), 200, "PUT /users/:id -> 200")
+    put_rec = put_r.json_record() else _ { panic("put") }
+    t.check_eq(dig_str(put_rec, "name") ?? "", "Alice2", "PUT updated name")
+
+    pat_r = c.patch("/users/${id1}", ["age": 32, "$unset": ["org": true]])
+    t.check_eq(pat_r.status(), 200, "PATCH /users/:id -> 200")
+    pat_rec = pat_r.json_record() else _ { panic("pat") }
+    t.check((dig_int(pat_rec, "age") ?? 0) == 32 && !pat_rec.has("org"), "PATCH updated age and unset org")
+    t.check_eq(c.patch("/users/${id1}", ["$unset": ["email": true]]).status(), 422, "PATCH cannot unset required email")
+
+    t.check_eq(c.delete("/users/${id1}").status(), 204, "DELETE /users/:id -> 204")
+    t.check_eq(c.get("/users/${id1}").status(), 404, "GET deleted -> 404")
+    t.check_eq(c.request("POST", "/users/${id1}", body: "{}".bytes).status(), 405, "POST /users/:id -> 405")
+    t.check_eq(c.request("POST", "/users", body: "{not-json".bytes).status(), 400, "malformed JSON -> 400")
+
+    big = Buf.new(5000)
+    for _i in 0..5000 {
+      _ = _i
+      big.push_byte(97)
+    }
+    t.check_eq(c.request("POST", "/users", body: big.to_bytes()).status(), 413, "oversized body -> 413")
+    nil
+  })
+
+  t.test("Content negotiation (JSON / MessagePack), inter-service ctx.call, action, and static_dir", () {
+    sdir = "/tmp/alumna_api_static_test"
+    _ = fs.remove_dir_all(sdir)
+    _ = fs.make_dir(sdir)
+    _ = fs.write("${sdir}/app.js", "console.log(1);")
+    _ = fs.write_bytes("${sdir}/app.js.gz", "gz-js".bytes)
+
+    cf = CustomFormat.new("sku", (s: String): Bool { s.starts_with("SKU-") }, "must start with SKU-")
+    prod_sc = Schema.new().str("sku", custom_format: cf).int("qty", min: 0.0)
+
+    app = App.new()
+      .static_dir("/assets", sdir, precompressed: true)
+      .memory("/products", schema: prod_sc)
+      .memory("/audit")
+      .action("/checkout", on: :create, handler: (ctx: Context): Record | ServiceError {
+        sku = ctx.data_str("sku") ?? return ServiceError.bad_request("missing sku")
+        _ = ctx.call("/products", :create, data: ["sku": sku, "qty": 1])?
+        _ = ctx.call("/audit", :create, data: ["event": "checkout", "sku": sku])?
+        ["status": "ok", "sku": sku]
+      })
+
+    c = AppClient.from_app(app) else _ { panic("from_app") }
+
+    // MessagePack request + MessagePack response
+    mp_body = msgpack.encode_record(["sku": "SKU-1", "qty": 5]) else _ { panic("mp") }
+    mp_resp = c.request(
+      "POST",
+      "/products",
+      body: mp_body,
+      headers: [
+        http.Header { name: "Content-Type", value: "application/msgpack" },
+        http.Header { name: "Accept", value: "application/x-msgpack" },
+      ]
+    )
+    t.check_eq(mp_resp.status(), 201, "MessagePack POST -> 201")
+    t.check_eq(mp_resp.header("Content-Type") ?? "", "application/msgpack", "MessagePack Content-Type")
+    dec = msgpack.decode_record(mp_resp.raw.body) else _ { panic("dec mp") }
+    t.check_eq(dig_str(dec, "sku") ?? "", "SKU-1", "MessagePack decoded response")
+
+    // MessagePack list response
+    mp_list = c.get("/products", headers: [http.Header { name: "Accept", value: "application/msgpack" }])
+    t.check_eq(mp_list.status(), 200, "MessagePack GET list -> 200")
+    t.check_eq(mp_list.header("Content-Type") ?? "", "application/msgpack", "MessagePack list Content-Type")
+
+    // Inter-service ctx.call via /checkout action
+    chk = c.post("/checkout", ["sku": "SKU-2"])
+    t.check_eq(chk.status(), 201, "checkout action -> 201")
+    audit_recs = c.get("/audit").json_records() else _ { panic("audit") }
+    t.check_eq(audit_recs.size, 1, "audit record created via internal ctx.call")
+    t.check_eq(c.post("/checkout", ["sku": "BAD"]).status(), 422, "internal ctx.call propagates 422 validation error")
+
+    // Static assets: uncompressed, gzip precompressed, HEAD, traversal 403
+    st_plain = c.get("/assets/app.js")
+    t.check_eq(st_plain.status(), 200, "static plain -> 200")
+    t.check_eq(st_plain.header("Content-Type") ?? "", "application/javascript", "static JS MIME")
+    st_gz = c.get("/assets/app.js", headers: [http.Header { name: "Accept-Encoding", value: "gzip" }])
+    t.check_eq(st_gz.header("Content-Encoding") ?? "", "gzip", "static precompressed .gz served")
+    st_head = c.request("HEAD", "/assets/app.js")
+    t.check_eq(st_head.status(), 200, "static HEAD -> 200")
+    t.check_eq(c.get("/assets/../etc/passwd").status(), 403, "static traversal -> 403")
+
+    _ = fs.remove_dir_all(sdir)
+    nil
+  })
+
+  t.finish()
+}

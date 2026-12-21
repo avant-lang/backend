@@ -1,0 +1,195 @@
+import alumna {
+  App,
+  AppClient,
+  BuildError,
+  Context,
+  Record,
+  Schema,
+  Service,
+  ServiceError,
+  SqliteService,
+  dig_int,
+  dig_str,
+  jwt_encode,
+}
+import std.fs
+import std.http
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("SQLite E2E via App.sqlite: WAL readers, pushdown parity, and concurrent reads", () {
+    db_path = "/tmp/alumna_api_sqlite_e2e.db"
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+
+    sc = Schema.new()
+      .str("email", format: :email, unique: true, indexed: true)
+      .int("age", indexed: true)
+      .bool("vip", required: false)
+      .str("tag", required: false)
+      .index(["age", "email"])
+
+    app = App.new().sqlite("/users", db_path, table: "users", schema: sc)
+    c = AppClient.from_app(app) else _ { panic("from_app") }
+    c.target.create_indexes() else _ { panic("create_indexes") }
+
+    // Create records including NULL optional fields to test $ne/$nin NULL inclusion parity
+    _ = c.post("/users", ["email": "a@ex.com", "age": 20, "vip": true, "tag": "x"])
+    _ = c.post("/users", ["email": "b@ex.com", "age": 30, "vip": false])
+    _ = c.post("/users", ["email": "c@ex.com", "age": 40])
+
+    // $ne and $nin include NULL rows (matching MemoryService semantics)
+    ne_recs = c.get("/users?tag[$ne]=x").json_records() else _ { panic("ne") }
+    t.check_eq(ne_recs.size, 2, "SQLite $ne includes NULL tag rows")
+    nin_recs = c.get("/users?tag[$nin]=x").json_records() else _ { panic("nin") }
+    t.check_eq(nin_recs.size, 2, "SQLite $nin includes NULL tag rows")
+
+    // Canonical ID enforcement: 01 -> 404, 404-before-422 on update, PATCH + $unset, DELETE, pushdown ops
+    t.check_eq(c.get("/users/01").status(), 404, "non-canonical id 01 -> 404")
+    t.check_eq(c.put("/users/999", ["email": "a@ex.com", "age": 10]).status(), 404, "update missing id -> 404 before 422")
+    t.check_eq(c.post("/users", ["email": "a@ex.com", "age": 25]).status(), 422, "SQLite unique email -> 422")
+    t.check_eq(c.patch("/users/1", ["age": 21, "$unset": ["tag": true]]).status(), 200, "SQLite PATCH + $unset -> 200")
+    t.check_eq(c.put("/users/2", ["email": "b2@ex.com", "age": 31]).status(), 200, "SQLite PUT -> 200")
+    t.check_eq(c.get("/users?age[$gt]=20&age[$lte]=35&email[$in]=a@ex.com,b2@ex.com&$sort=age:asc&$skip=0&$limit=5&$select=email").status(), 200, "SQLite full pushdown ops")
+    t.check_eq(c.delete("/users/3").status(), 204, "SQLite DELETE -> 204")
+    t.check_eq(c.get("/users/3").status(), 404, "SQLite GET deleted -> 404")
+
+    // Concurrent WAL reader stress (16 parallel GET/FIND tasks)
+    done = sync.Channel(Bool).new(16)
+    for i in 0..16 {
+      idx = i
+      target = c.target
+      ch = done
+      _ = spawn {
+        cli = AppClient.new(target)
+        ok = if idx % 2 == 0 {
+          cli.get("/users/1").status() == 200
+        } else {
+          cli.get("/users?age[$gte]=20&$sort=age:-1&$limit=2").status() == 200
+        }
+        _ = ch.send(ok)
+      }
+    }
+    all_ok = true
+    for _i in 0..16 {
+      _ = _i
+      if !(done.recv() ?? false) { all_ok = false }
+    }
+    t.check(all_ok, "16 concurrent SQLite WAL reads succeeded")
+
+    // Private temp DB "" works cleanly
+    app_tmp = App.new().sqlite("/tmp", "", table: "t")
+    c_tmp = AppClient.from_app(app_tmp) else _ { panic("tmp") }
+    t.check_eq(c_tmp.post("/tmp", ["k": "v"]).status(), 201, "private temp SQLite DB create -> 201")
+    c_tmp.target.close()
+
+    c.target.close()
+    _ = fs.delete(db_path)
+    _ = fs.delete("${db_path}-wal")
+    _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  t.test("Live TCP + Unix socket servers (:rest vs :local JWT bypass), WS, jobs, and graceful close", () {
+    sec = "live-secret"
+    sock_path = "/tmp/alumna_api_live_test.sock"
+    _ = fs.delete(sock_path)
+
+    ticks = sync.AtomicInt.new(0)
+    stopped = sync.Mutex(Array(Int)).new([])
+
+    app = App.new()
+      .jwt(sec)
+      .every(time.Duration.millis(15), () { _ = ticks.fetch_add(1) })
+      .on_stop(() { stopped.with (a) { a.push(1) } })
+      .on_stop(() { stopped.with (a) { a.push(2) } })
+      .memory("/items")
+
+    compiled = app.compile() else _ { panic("compile") }
+
+    // 1. Live TCP server (:rest requires JWT)
+    port_ch = sync.Channel(Int).new(1)
+    tcp_closer_ch = sync.Channel(http.ServerCloser).new(1)
+    tcp_done = sync.Channel(Bool).new(1)
+    app_tcp = compiled
+    _ = spawn {
+      srv = http.listen(0, host: "127.0.0.1", loops: 1) else _ { panic("tcp listen") }
+      _ = app_tcp.mount_server(srv, provider: :rest)
+      _ = port_ch.send(srv.port())
+      _ = tcp_closer_ch.send(srv.closer())
+      srv.serve()
+      _ = tcp_done.send(true)
+    }
+    port = port_ch.recv() ?? panic("port")
+    tcp_closer = tcp_closer_ch.recv() ?? panic("tcp_closer")
+
+    // Unauthenticated TCP HTTP -> 401
+    r_unauth = http.get("http://127.0.0.1:${port}/items") else _ { panic("get unauth") }
+    t.check_eq(r_unauth.status, 401, "live TCP :rest requires JWT (401)")
+
+    // Authenticated TCP HTTP POST + GET -> 201 / 200
+    tok = jwt_encode(["sub": "u1"], sec) else _ { panic("tok") }
+    r_post = http.post(
+      "http://127.0.0.1:${port}/items",
+      "{\"name\":\"live\"}",
+      headers: [
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${tok}",
+      ]
+    ) else _ { panic("post live") }
+    t.check_eq(r_post.status, 201, "live TCP POST with JWT -> 201")
+
+    // 2. Live Unix socket server (:local bypasses JWT)
+    unix_closer_ch = sync.Channel(http.ServerCloser).new(1)
+    unix_done = sync.Channel(Bool).new(1)
+    app_u = compiled
+    _ = spawn {
+      us = http.listen_unix(sock_path, mode: 384) else _ { panic("unix listen") }
+      _ = app_u.mount_server(us, provider: :local)
+      _ = unix_closer_ch.send(us.closer())
+      us.serve()
+      _ = unix_done.send(true)
+    }
+    unix_closer = unix_closer_ch.recv() ?? panic("unix_closer")
+
+    uc = net.UnixConn.connect(sock_path) else _ { panic("unix connect") }
+    _ = uc.write("GET /items HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    ub = uc.read(1024) else _ { panic("unix read") }
+    uc.close()
+    t.check((String.from_utf8(ub) ?? "").contains("200 OK"), "live Unix :local bypasses JWT -> 200 OK")
+
+    // 3. Periodic job + clean shutdown + LIFO on_stop
+    stop_flag = sync.AtomicBool.new(false)
+    jobs_done = compiled.start_jobs(stop_flag)
+    waited_j = 0
+    while ticks.load() == 0 && waited_j < 1000 {
+      time.sleep(time.Duration.millis(5))
+      waited_j += 5
+    }
+    stop_flag.store(true)
+    _ = jobs_done.recv()
+    t.check(ticks.load() >= 1, "periodic job ticked")
+
+    tcp_closer.close()
+    unix_closer.close()
+    _ = tcp_done.recv()
+    _ = unix_done.recv()
+    compiled.close()
+    t.check(stopped.with (a): Bool { a.size == 2 && a[0] == 2 && a[1] == 1 }, "LIFO on_stop ran")
+    _ = fs.delete(sock_path)
+
+    // 4. CompiledApp.listen returns BuildError on invalid unix_socket path
+    c_bad = App.new().memory("/x").compile() else _ { panic("compile bad") }
+    t.check(switch c_bad.listen(0, host: "127.0.0.1", unix_socket: "/no_such_dir_alumna/s.sock") { case BuildError { true } else { false } }, "listen invalid unix_socket -> BuildError")
+    c_bad.close()
+    nil
+  })
+
+  t.finish()
+}
