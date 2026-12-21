@@ -259,6 +259,23 @@ fn main: Int {
     sq_r.close()
     t.check(switch svc_r.call_method(Context.new("/r", :find)) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite reader find after close -> 500")
     t.check(switch svc_r.call_method(Context.new("/r", :get, id: "1")) { case e: ServiceError { e.status == 500 } else { false } }, "sqlite reader get after close -> 500")
+
+    // SQLite Time & Bytes unique pushdown + fallback unique on array with nil
+    sc_tb = Schema.new()
+      .time("at", required: false)
+      .bytes("tok", required: false)
+      .array_of("tags", :str, required: false)
+      .index(["at"], unique: true)
+      .index(["tok"], unique: true)
+      .index(["tags"], unique: true)
+    sq_tb = SqliteService.open(":memory:", table: "tb", schema: sc_tb) else _ { panic("sq_tb") }
+    svc_tb = sq_tb.to_service()
+    _ = svc_tb.call_method(Context.new("/tb", :create, data: ["at": t0, "tok": "ab".bytes, "tags": ["a"]])) else _ { panic("tb1") }
+    _ = svc_tb.call_method(Context.new("/tb", :create, data: ["tags": nil])) else _ { panic("tb2") }
+    t.check(switch svc_tb.call_method(Context.new("/tb", :create, data: ["at": t0])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite unique Time -> 422")
+    t.check(switch svc_tb.call_method(Context.new("/tb", :create, data: ["tok": "ab".bytes])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite unique Bytes -> 422")
+    t.check(switch svc_tb.call_method(Context.new("/tb", :create, data: ["tags": ["a"]])) { case e: ServiceError { e.status == 422 } else { false } }, "sqlite fallback unique array -> 422")
+    sq_tb.close()
     _ = fs.delete(db_file)
     _ = fs.delete("${db_file}-wal")
     _ = fs.delete("${db_file}-shm")

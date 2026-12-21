@@ -43,6 +43,7 @@ import alumna.msgpack
 import std.fs
 import std.http
 import std.net
+import std.process
 import std.sync
 import std.testing
 import std.time
@@ -393,7 +394,9 @@ fn main: Int {
     rb_bs = tcp.read(512) else _ { panic("rb read") }
     t.check(rb_bs.size > 0, "live WS binary frame got error reply")
 
-    // Exercise ws_push_socket close via close_all(), then close TCP and server
+    // Exercise ws_push_socket send_text, send_bytes, and close via connections
+    _ = compiled.connections.send("ws-1", "hi")
+    _ = compiled.connections.send_bytes("ws-1", "hi".bytes)
     compiled.connections.close_all()
     tcp.close()
     closer.close()
@@ -420,6 +423,32 @@ fn main: Int {
     rr = run_rule((_c: Context): ServiceError? { ServiceError.bad_request("rr") }, path: "/t")
     t.check(if e = rr.error { e.status == 400 } else { false }, "run_rule returns error")
     _ = build_ctx()
+
+    // CompiledApp.listen invalid unix_socket -> BuildError & full App.listen() + SIGTERM graceful shutdown
+    c_bad_u = App.new().memory("/u").compile() else _ { panic("c_bad_u") }
+    t.check(switch c_bad_u.listen(0, host: "127.0.0.1", unix_socket: "/no_such_unit_dir/s.sock") { case BuildError { true } else { false } }, "unit listen invalid unix_socket -> BuildError")
+    c_bad_u.close()
+
+    sock_u = "/tmp/alumna_unit_full_listen.sock"
+    _ = fs.delete(sock_u)
+    u_stopped = sync.AtomicBool.new(false)
+    app_u = App.new()
+      .action("/ok", on: :find, handler: (_c: Context): Record | ServiceError { ["ok": true] })
+      .every(time.Duration.millis(10), () { })
+      .on_stop(() { u_stopped.store(true) })
+    my_pid = process.pid()
+    _ = spawn {
+      waited = 0
+      while !fs.exists(sock_u) && waited < 2000 {
+        time.sleep(time.Duration.millis(10))
+        waited += 10
+      }
+      time.sleep(time.Duration.millis(20))
+      _ = process.run("/bin/kill", ["-TERM", "${my_pid}"])
+    }
+    app_u.listen(0, host: "127.0.0.1", unix_socket: sock_u, loops: 1, shutdown_timeout: time.Duration.seconds(1))
+    t.check(u_stopped.load(), "unit App.listen stopped cleanly on SIGTERM")
+    _ = fs.delete(sock_u)
 
     _ = fs.remove_dir_all(sdir)
     nil

@@ -2,13 +2,19 @@ import alumna {
   App,
   AppClient,
   BuildError,
+  Connections,
   Context,
+  CustomFormat,
+  Query,
   Record,
   SameSite,
   Schema,
+  Service,
   ServiceError,
   Session,
   SessionStore,
+  SocketClient,
+  StoreError,
   dig_int,
   dig_str,
 }
@@ -233,6 +239,86 @@ fn main: Int {
     _ = fs.delete(db_path)
     _ = fs.delete("${db_path}-wal")
     _ = fs.delete("${db_path}-shm")
+    nil
+  })
+
+  t.test("Custom Service via app.mount, rich schema 422s, SQLite fallback unique, and WS send_bytes", () {
+    // 1. Custom Service port adapter exercising all 6 CRUD methods + StoreError -> 500
+    custom_svc = Service.new(
+      nil,
+      (_ctx: Context): Array(Record) | ServiceError { [["id": "1", "src": "custom"]] },
+      (ctx: Context): Record | ServiceError | Nil { if (ctx.id ?? "") == "1" { ["id": "1", "src": "custom"] } else { nil } },
+      (ctx: Context): Record | ServiceError {
+        if (dig_str(ctx.data, "fail") ?? "") == "yes" { return ServiceError.internal((StoreError { msg: "disk full" }).message()) }
+        ["id": "2", "src": "custom"]
+      },
+      (ctx: Context): Record | ServiceError { ["id": ctx.id ?? "", "updated": true] },
+      (ctx: Context): Record | ServiceError { ["id": ctx.id ?? "", "patched": true] },
+      (ctx: Context): Void | ServiceError {
+        if (ctx.id ?? "") != "1" { return ServiceError.not_found() }
+      },
+      (): Void | ServiceError { }
+    )
+
+    // 2. Remaining Schema constraint rejections over HTTP
+    cf = CustomFormat.new("code", (s: String): Bool { s.starts_with("X-") }, "must start with X-")
+    val_sc = Schema.new()
+      .str("kind", one_of: ["a", "b"])
+      .str("pat", pattern: "^[0-9]+$")
+      .str("cf", custom_format: cf)
+      .float("f", min: 1.0, max: 10.0)
+      .bool("b")
+      .time("t")
+      .bytes("raw")
+      .array_of("arr", :int, min_length: 1, max_length: 2)
+
+    // 3. SQLite non-pushable unique constraint (array field) -> exercises fallback unique scan
+    db_fb = "/tmp/alumna_api_sqlite_fallback_uniq.db"
+    _ = fs.delete(db_fb)
+    _ = fs.delete("${db_fb}-wal")
+    _ = fs.delete("${db_fb}-shm")
+    fb_sc = Schema.new()
+      .array_of("tags", :str)
+      .index(["tags"], unique: true)
+
+    conns = Connections.memory()
+    app = App.new()
+      .connections(conns)
+      .mount("/custom", custom_svc)
+      .memory("/val", schema: val_sc)
+      .sqlite("/fb", db_fb, table: "fb", schema: fb_sc)
+
+    c = AppClient.from_app(app) else _ { panic("app3") }
+
+    // Custom service CRUD + 500
+    t.check_eq(c.get("/custom").status(), 200, "custom find -> 200")
+    t.check_eq(c.get("/custom/1").status(), 200, "custom get hit -> 200")
+    t.check_eq(c.get("/custom/9").status(), 404, "custom get miss -> 404")
+    t.check_eq(c.post("/custom", ["x": 1]).status(), 201, "custom create -> 201")
+    t.check_eq(c.post("/custom", ["fail": "yes"]).status(), 500, "custom create error -> 500")
+    t.check_eq(c.put("/custom/1", ["x": 2]).status(), 200, "custom update -> 200")
+    t.check_eq(c.patch("/custom/1", ["x": 3]).status(), 200, "custom patch -> 200")
+    t.check_eq(c.delete("/custom/1").status(), 204, "custom remove hit -> 204")
+    t.check_eq(c.delete("/custom/9").status(), 404, "custom remove miss -> 404")
+
+    // Schema constraint 422s
+    t.check_eq(c.post("/val", ["kind": "c", "pat": "abc", "cf": "bad", "f": 0.5, "b": "notbool", "t": "not-time", "raw": "not-bytes", "arr": []]).status(), 422, "schema all min/format/type mismatches -> 422")
+    t.check_eq(c.post("/val", ["kind": "a", "pat": "12", "cf": "X-1", "f": 99.0, "b": true, "t": "2025-01-01T00:00:00Z", "raw": [1], "arr": [1, 2, 3]]).status(), 422, "schema max float & max array len -> 422")
+
+    // SQLite fallback unique scan on array field
+    t.check_eq(c.post("/fb", ["tags": ["a", "b"]]).status(), 201, "sqlite fallback unique 1 -> 201")
+    t.check_eq(c.post("/fb", ["tags": ["a", "c"]]).status(), 201, "sqlite fallback unique 2 -> 201")
+    t.check_eq(c.post("/fb", ["tags": ["a", "b"]]).status(), 422, "sqlite fallback unique dup -> 422")
+
+    // WebSocket send_bytes & count
+    ws = SocketClient.open(c.target, ws_id: 9)
+    t.check_eq(conns.count(), 1, "ws connection registered")
+    t.check(conns.send_bytes(ws.connection_id, mk_bytes([1, 2, 3])), "ws send_bytes succeeded")
+    ws.close()
+    c.target.close()
+    _ = fs.delete(db_fb)
+    _ = fs.delete("${db_fb}-wal")
+    _ = fs.delete("${db_fb}-shm")
     nil
   })
 

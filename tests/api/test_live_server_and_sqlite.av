@@ -15,6 +15,7 @@ import alumna {
 import std.fs
 import std.http
 import std.net
+import std.process
 import std.sync
 import std.testing
 import std.time
@@ -188,6 +189,41 @@ fn main: Int {
     c_bad = App.new().memory("/x").compile() else _ { panic("compile bad") }
     t.check(switch c_bad.listen(0, host: "127.0.0.1", unix_socket: "/no_such_dir_alumna/s.sock") { case BuildError { true } else { false } }, "listen invalid unix_socket -> BuildError")
     c_bad.close()
+
+    // 5. Full App.listen() lifecycle with TCP + Unix socket + periodic job + SIGTERM graceful shutdown
+    sock_listen = "/tmp/alumna_api_full_listen.sock"
+    _ = fs.delete(sock_listen)
+    listen_ticks = sync.AtomicInt.new(0)
+    listen_stopped = sync.AtomicBool.new(false)
+    app_listen = App.new()
+      .action("/ping", on: :find, handler: (_ctx: Context): Record | ServiceError { ["pong": true] })
+      .every(time.Duration.millis(10), () { _ = listen_ticks.fetch_add(1) })
+      .on_stop(() { listen_stopped.store(true) })
+
+    my_pid = process.pid()
+    got_pong = sync.AtomicBool.new(false)
+    _ = spawn {
+      waited = 0
+      while !fs.exists(sock_listen) && waited < 2000 {
+        time.sleep(time.Duration.millis(10))
+        waited += 10
+      }
+      if uc2 = net.UnixConn.connect(sock_listen) {
+        _ = uc2.write("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        if resp_b = uc2.read(1024) {
+          if (String.from_utf8(resp_b) ?? "").contains("pong") {
+            got_pong.store(true)
+          }
+        } else _ { }
+        uc2.close()
+      } else _ { }
+      time.sleep(time.Duration.millis(25))
+      _ = process.run("/bin/kill", ["-TERM", "${my_pid}"])
+    }
+    app_listen.listen(0, host: "127.0.0.1", unix_socket: sock_listen, loops: 1, shutdown_timeout: time.Duration.seconds(1))
+    t.check(got_pong.load(), "App.listen served live Unix socket request")
+    t.check(listen_stopped.load(), "App.listen ran on_stop on SIGTERM")
+    _ = fs.delete(sock_listen)
     nil
   })
 
