@@ -558,7 +558,16 @@ Foundational metadata fields use Avant's `pub get` read-only fields, so downstre
 
 ### Validation
 
-When a `schema:` is passed to `.memory`, `.sqlite`, or `.mount`, Alumna automatically appends `validate(schema)` on `:write` (`:create`, `:update`, `:patch`) after your service `before` rules. Pass `validate: false` to opt out, or call `s.validate()` / `validate(schema)` explicitly to control ordering.
+When a `schema:` is passed to `.memory`, `.sqlite`, or `.mount`, Alumna automatically appends `validate(schema)` on `:write` (`:create`, `:update`, `:patch`) after your service `before` rules. When you need rules to run *after* schema validation (such as domain checks on validated fields or injecting `read_only: true` timestamps), call `s.validate()` at the exact point you want it—doing so places validation there and disables the trailing auto-validation so it never runs twice (pass `validate: false` to disable validation entirely):
+
+```avant
+app.memory("/customers", schema: customer_schema) (s) {
+  s.before(auth)                                    // runs before validation
+  s.validate()                                      // runs schema validation here
+  s.before(check_document, on: :write)              // runs after schema validation
+  s.before(timestamp(["created_at"]), on: :create)  // safely injects read_only fields
+}
+```
 
 Validation failures return `422 Unprocessable Entity` with per-field details.
 
