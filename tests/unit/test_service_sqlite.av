@@ -45,6 +45,10 @@ fn main: Int {
       }
     }
     t.check(switch Service.action().call_method(Context.new("/a", :options)) { case ServiceError { false } else { true } }, "call_method :options")
+    // Service.action(on: :find) returns Result.one and preserves singleton_find across non-find with_* overrides
+    act_find = Service.action(on: :find, handler: (_c: Context): Record | ServiceError { ["ok": true] })
+      .with_create((_c: Context): Record | ServiceError { ["created": true] })
+    t.check(switch act_find.call_method(Context.new("/h", :find)) { case r: Result { switch r { case one (_) { true } else { false } } } else { false } }, "action(:find).with_create preserves Result.one")
 
     // with_* overrides
     base = Service.memory()

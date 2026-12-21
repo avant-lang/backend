@@ -184,7 +184,7 @@ Route and method resolution run before request body decoding, so unknown routes 
 
 ### Non-CRUD Actions and Method Overrides
 
-For RPC-style or health/auth endpoints that do not need full CRUD, use `app.action(path, on:)` with a trailing handler block. Requests with any other verb automatically receive `405 Method Not Allowed`:
+For RPC-style or health/auth endpoints that do not need full CRUD, use `app.action(path, on:)` with a trailing handler block. Handlers return a single `Record` (serialized as a JSON/MessagePack object, even for `on: :find`), and requests with any other verb automatically receive `405 Method Not Allowed`:
 
 ```avant
 app = App.new()
@@ -606,7 +606,7 @@ app = App.new().logger((line: String) { eputs(line) })
 
 ### Rate Limiter
 
-Fixed-window rate limiting with `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers, returning `429 Too Many Requests` when exceeded (skipping `:options` preflights, and returning `500` on backing `StoreError`):
+Fixed-window rate limiting with `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers, returning `429 Too Many Requests` with a standard `Retry-After` header when exceeded (skipping `:options` preflights, and returning `500` on backing `StoreError`):
 
 ```avant
 app = App.new().rate_limit(100, window: time.minutes(1))

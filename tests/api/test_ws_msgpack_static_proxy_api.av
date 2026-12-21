@@ -152,21 +152,21 @@ fn main: Int {
     t.check_eq(c_st.get("/no-such-route").status(), 404, "unknown route -> 404")
     r_enc = c_st.get("/whoami/?q=hello%20world")
     t.check_eq(r_enc.status(), 200, "trailing slash normalized -> 200")
-    enc_recs = r_enc.json_records() else _ { panic("enc") }
-    t.check_eq(dig_str(enc_recs[0], "q") ?? "", "hello world", "URL-encoded query decoded")
+    enc_rec = r_enc.json_record() else _ { panic("enc") }
+    t.check_eq(dig_str(enc_rec, "q") ?? "", "hello world", "URL-encoded query decoded (action on :find returns JSON object)")
 
     // Proxy trust: Forwarded with IPv6 CIDR & X-Real-IP with :all
     r_fwd = c_st.get("/whoami", headers: [http.Header { name: "Forwarded", value: "for=198.51.100.9, for=\"[2001:db8::2]:443\"" }])
-    fwd_recs = r_fwd.json_records() else _ { panic("fwd") }
-    t.check_eq(dig_str(fwd_recs[0], "ip") ?? "", "198.51.100.9", "Forwarded resolved through trusted IPv6 CIDR")
+    fwd_rec = r_fwd.json_record() else _ { panic("fwd") }
+    t.check_eq(dig_str(fwd_rec, "ip") ?? "", "198.51.100.9", "Forwarded resolved through trusted IPv6 CIDR")
 
     app_all = App.new()
       .trust_proxies(:all)
       .action("/whoami", on: :find, handler: (ctx: Context): Record | ServiceError { ["ip": ctx.remote_ip] })
     c_all = AppClient.from_app(app_all) else _ { panic("all") }
     r_xri = c_all.get("/whoami", headers: [http.Header { name: "X-Real-IP", value: "203.0.113.42:8080" }])
-    xri_recs = r_xri.json_records() else _ { panic("xri") }
-    t.check_eq(dig_str(xri_recs[0], "ip") ?? "", "203.0.113.42", "X-Real-IP resolved under :all")
+    xri_rec = r_xri.json_record() else _ { panic("xri") }
+    t.check_eq(dig_str(xri_rec, "ip") ?? "", "203.0.113.42", "X-Real-IP resolved under :all")
 
     _ = fs.remove_dir_all(sdir)
     nil

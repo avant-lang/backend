@@ -233,13 +233,16 @@ fn main: Int {
     r_rw = c.get("/articles/missing-id", headers: [http.Header { name: "X-API-Key", value: "rw-1" }, http.Header { name: "X-Rewrite-Err", value: "1" }])
     t.check_eq(r_rw.status(), 409, "on_error rewrote 404 -> 409")
 
-    // Custom key_fn rate limiting (2 allowed, 3rd -> 429 with Retry-After)
+    // Custom key_fn rate limiting (2 allowed without Retry-After, 3rd -> 429 with Retry-After == X-RateLimit-Reset)
     rl_h = [http.Header { name: "X-API-Key", value: "bucket-a" }]
-    t.check_eq(c.get("/articles", headers: rl_h).status(), 200, "key_fn rl 1/2")
+    r_rl1 = c.get("/articles", headers: rl_h)
+    t.check_eq(r_rl1.status(), 200, "key_fn rl 1/2")
+    t.check(if _ = r_rl1.header("Retry-After") { false } else { true }, "200 omits Retry-After")
     t.check_eq(c.get("/articles", headers: rl_h).status(), 200, "key_fn rl 2/2")
     r_429 = c.get("/articles", headers: rl_h)
     t.check_eq(r_429.status(), 429, "key_fn rl 3/2 -> 429")
     t.check_eq(r_429.header("X-RateLimit-Remaining") ?? "", "0", "429 sets X-RateLimit-Remaining: 0")
+    t.check_eq(r_429.header("Retry-After") ?? "", r_429.header("X-RateLimit-Reset") ?? "mismatch", "429 Retry-After matches X-RateLimit-Reset")
 
     // ServiceError HTTP status mapping: 403, 409, 500, 503
     t.check_eq(c.get("/err/403", headers: [http.Header { name: "X-API-Key", value: "e1" }]).status(), 403, "403 mapped")

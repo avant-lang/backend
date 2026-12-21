@@ -313,10 +313,12 @@ pub fn rate_limit(
       case rh: RateHit {
         rem = limit - rh.count
         if rem < 0 { rem = 0 }
+        reset_sec = if rh.reset_in_sec < 0 { 0 } else { rh.reset_in_sec }
         ctx.http.set_header("X-RateLimit-Limit", "${limit}")
         ctx.http.set_header("X-RateLimit-Remaining", "${rem}")
-        ctx.http.set_header("X-RateLimit-Reset", "${rh.reset_in_sec}")
+        ctx.http.set_header("X-RateLimit-Reset", "${reset_sec}")
         if rh.count > limit {
+          ctx.http.set_header("Retry-After", "${reset_sec}")
           return ServiceError.too_many_requests("Rate limit exceeded")
         }
         return nil
