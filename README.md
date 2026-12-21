@@ -957,12 +957,20 @@ See [DIVERGENCES.md](DIVERGENCES.md) for a detailed comparison of intentional im
 
 ## Contributing
 
-Contributions are welcome. Run the full verification suite before opening a pull request:
+Contributions are welcome. The repository uses a three-tier verification strategy: bottom-up unit tests (`tests/unit/`), top-down HTTP/WebSocket API tests (`tests/api/`), and parallel mutation testing on core modules (`--mutate --mutate-min`).
+
+Run the fast check script for formatting, examples, and tests:
 
 ```sh
 git clone https://github.com/alumna/avant-alumna
 cd avant-alumna
 sh tools/check-examples.sh
+```
+
+Run all three tiers (including `--coverage --coverage-full-lines` and `--mutate`) with:
+
+```sh
+sh tools/verify.sh
 ```
 
 ---

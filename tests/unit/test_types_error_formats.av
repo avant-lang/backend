@@ -91,7 +91,9 @@ fn main: Int {
     t.check(!is_email("a@b_c.co"), "email invalid domain char _ rejected")
     t.check(!is_email("a@b..co"), "email double dot domain rejected")
     t.check(!is_email("a@bcde"), "email missing dot in domain rejected")
-    t.check(!is_email("a@b.c"), "email 1-char TLD rejected")
+    t.check(!is_email("a@b.c"), "email 1-char TLD on 3-char domain rejected")
+    t.check(!is_email("a@foo.c"), "email 1-char TLD on longer domain rejected")
+    t.check(is_email("a@b.co"), "email 4-char domain with 2-char TLD accepted")
 
     // ObjectId boundaries: 0, 9, A, F, a, f and adjacent invalid bytes '/', ':', '@', 'G', '`', 'g'
     t.check(is_object_id("09AFaf0123456789abcdefAB"), "object_id valid hex boundaries")

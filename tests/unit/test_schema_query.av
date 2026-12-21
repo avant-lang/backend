@@ -213,6 +213,10 @@ fn main: Int {
     q_clamp.apply_limit_caps(10, 25)
     t.check_eq(q_clamp.limit ?? -1, 25, "limit clamped to max_limit")
 
+    // Boundary checks: $limit=0, $skip=0 allowed; leading-bracket "[$eq]" stays literal field name
+    q_zero = Query.parse([("$limit", "0"), ("$skip", "0"), ("[$eq]", "v")])
+    t.check((if _ = q_zero.parse_error { false } else { true }) && (q_zero.limit ?? -1) == 0 && (q_zero.skip ?? -1) == 0 && q_zero.filters.has("[$eq]"), "$limit=0, $skip=0, and leading-bracket key")
+
     // Parse error cases (including preserving first error on subsequent bad params)
     t.check(if _ = Query.parse([("$limit", "-1"), ("$limit", "abc")]).parse_error { true } else { false }, "negative $limit")
     t.check(if _ = Query.parse([("$limit", "abc"), ("$skip", "-1")]).parse_error { true } else { false }, "invalid $limit")

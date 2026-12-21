@@ -60,13 +60,17 @@ fn main: Int {
     time.sleep(time.Duration.millis(15))
     t.check(switch mc.get("exp1") { case nil { true } else { false } }, "expired key deleted on get")
 
-    // Fill with 2 expirable entries -> set 3rd triggers prune + evict_one_expirable
+    // Fill with 2 expirable entries -> set 3rd triggers prune + evict_one_expirable (cap stays at 2)
     mc.set("a", "1".bytes, time.Duration.seconds(60)) else _ { panic("a") }
     mc.set("b", "2".bytes, time.Duration.seconds(60)) else _ { panic("b") }
     mc.set("c", "3".bytes, time.Duration.seconds(60)) else _ { panic("c") }
     t.check(switch mc.get("c") { case Bytes { true } else { false } }, "set evicted expirable entry")
+    live_abc = (if _ = switch mc.get("a") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc.get("b") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc.get("c") { case b: Bytes { b } else { nil } } { 1 } else { 0 })
+    t.check_eq(live_abc, 2, "max_entries == 2 enforced on set")
 
-    // set_nx on expired key succeeds; set_nx when full triggers prune + evict_one_expirable
+    // set_nx on expired key succeeds; set_nx when full triggers prune + evict_one_expirable (cap stays at 2)
     mc2 = MemoryCache.new(cleanup_every: 1, max_entries: 2)
     mc2.set("e1", "1".bytes, time.Duration.millis(5)) else _ { panic("e1") }
     time.sleep(time.Duration.millis(15))
@@ -76,6 +80,10 @@ fn main: Int {
     t.check(r_nx1, "set_nx overwrites expired key")
     t.check(r_nx2, "set_nx 2nd key")
     t.check(r_nx3, "set_nx 3rd key evicts expirable")
+    live_e = (if _ = switch mc2.get("e1") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc2.get("e2") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc2.get("e3") { case b: Bytes { b } else { nil } } { 1 } else { 0 })
+    t.check_eq(live_e, 2, "max_entries == 2 enforced on set_nx")
 
     // Non-expirable entries via incr -> triggers evict_one_any in set, set_nx, and incr
     mc3 = MemoryCache.new(cleanup_every: 10, max_entries: 2)
@@ -85,14 +93,22 @@ fn main: Int {
     t.check_eq(i1, 1, "incr n1 -> 1")
     t.check_eq(i2, 2, "incr n1 -> 2")
     t.check_eq(i3, 1, "incr n2 -> 1")
-    // Full with non-expirable keys: incr n3 triggers evict_one_any
+    // Full with non-expirable keys: incr n3 triggers evict_one_any and enforces cap == 2
     i4 = mc3.incr("n3") else _ { panic("i4") }
     t.check_eq(i4, 1, "incr n3 evicts non-expirable")
+    live_n = (if _ = switch mc3.get("n1") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc3.get("n2") { case b: Bytes { b } else { nil } } { 1 } else { 0 }) +
+    (if _ = switch mc3.get("n3") { case b: Bytes { b } else { nil } } { 1 } else { 0 })
+    t.check_eq(live_n, 2, "max_entries == 2 enforced on incr")
+    // set_nx on existing non-expirable key returns false (expires_at == 0)
+    r_nx_dup = mc3.set_nx("n3", "x".bytes, time.Duration.seconds(60)) else _ { panic("r_nx_dup") }
+    t.check(!r_nx_dup, "set_nx returns false on non-expirable key")
     // Full with non-expirable keys: set triggers evict_one_any
     mc3.set("s1", "v".bytes, time.Duration.seconds(60)) else _ { panic("s1") }
-    // Full with 1 non-expirable + 1 expirable: incr triggers evict_one_expirable
+    // Full with 1 non-expirable + 1 expirable: incr triggers evict_one_expirable (s1 evicted)
     i5 = mc3.incr("n4") else _ { panic("i5") }
     t.check_eq(i5, 1, "incr n4 evicts expirable")
+    t.check(switch mc3.get("s1") { case nil { true } else { false } }, "incr evicted expirable s1")
     // Full with 2 non-expirable: set_nx triggers evict_one_any
     r_nx4 = mc3.set_nx("nx1", "v".bytes, time.Duration.seconds(60)) else _ { panic("r_nx4") }
     t.check(r_nx4, "set_nx evicts non-expirable")
@@ -128,16 +144,24 @@ fn main: Int {
     t.check_eq(conns.send_topic("t1", "evt"), 2, "send_topic 2 members")
     t.check_eq(conns.send_topic("empty", "evt"), 0, "send_topic empty")
 
-    // unwatch keeping remaining members vs deleting empty topic/conn_topics
+    // unwatch keeping remaining members vs deleting empty topic/conn_topics,
+    // and verify unregister cleans up all topics still watched by c1.
+    conns.watch("c1", "t3")
     conns.unwatch("c1", "t1")
     t.check_eq(conns.send_topic("t1", "evt2"), 1, "c1 unwatched t1, c2 remains")
     conns.unwatch("c1", "t2")
     t.check_eq(conns.send_topic("t2", "evt3"), 0, "t2 deleted when empty")
+    t.check_eq(conns.send_topic("t3", "evt3b"), 1, "c1 still on t3 after unwatching t1 & t2")
 
-    // unregister removes from remaining topics (both keeping others and deleting empty)
+    // unregister removes from remaining topics (both keeping others and deleting empty);
+    // re-registering c1 must NOT receive messages from previously watched topics.
     conns.watch("c1", "t1")
     conns.unregister("c1")
     t.check_eq(conns.send_topic("t1", "evt4"), 1, "unregister c1 keeps c2")
+    conns.register("c1", make_sock("c1-new"))
+    t.check_eq(conns.send_topic("t3", "evt4b"), 0, "re-registered c1 does not leak into old topic t3")
+    t.check_eq(conns.send_topic("t1", "evt4c"), 1, "re-registered c1 does not leak into old topic t1")
+    conns.unregister("c1")
     conns.unregister("c2")
     t.check_eq(conns.send_topic("t1", "evt5"), 0, "unregister c2 empties t1")
 

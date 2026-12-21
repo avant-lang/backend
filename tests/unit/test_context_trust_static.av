@@ -173,6 +173,7 @@ fn main: Int {
   t.test("trust.av: IPv4/IPv6 parsing, CIDR containment, Forwarded/XFF/X-Real-IP edges", () {
     // IPv4/IPv6 parse edge cases
     t.check(if _ = parse_ipv4("10.0.0.1") { true } else { false }, "valid ipv4")
+    t.check(if _ = parse_ipv4("255.0.0.255") { true } else { false }, "max octet 255 ipv4")
     t.check(if _ = parse_ipv4("10.0.1") { false } else { true }, "short ipv4")
     t.check(if _ = parse_ipv4("01.0.0.1") { false } else { true }, "leading zero ipv4")
     t.check(if _ = parse_ipv4("256.0.0.1") { false } else { true }, "overflow ipv4")
@@ -180,10 +181,12 @@ fn main: Int {
     t.check(if _ = parse_ipv4("") { false } else { true }, "empty ipv4")
     t.check(if _ = parse_ipv4("10..0.1") { false } else { true }, "empty octet ipv4")
 
-    t.check(if _ = parse_ipv6("2001:0DB8:0000:0000:0000:ff00:0042:8329") { true } else { false }, "full ipv6 with uppercase hex")
+    t.check(if ip = parse_ipv6("2001:09AF:0000:0000:0000:af09:0042:8329") { ip.hi != 0 && ip.lo != 0 } else { false }, "full ipv6 with 0/9/A/F/a/f boundaries")
     t.check(if _ = parse_ipv6("::1") { true } else { false }, "compressed ::1")
+    t.check(if ip = parse_ipv6("::1:2:3:4:5:6:7") { ip.hi == ((1 << 32) | (2 << 16) | 3) && ip.lo != 0 } else { false }, "7 right groups with leading ::")
+    t.check(if ip = parse_ipv6("2001:db8::1:2") { ip.lo == ((1 << 16) | 2) } else { false }, "middle :: ipv6 preserves right group order")
     t.check(if _ = parse_ipv6("fe80::") { true } else { false }, "trailing :: ipv6")
-    t.check(if _ = parse_ipv6("2001:db8::1:2") { true } else { false }, "middle :: ipv6")
+    t.check(if _ = parse_ipv6("::1::2") { false } else { true }, "double :: starting at index 0")
     t.check(if _ = parse_ipv6("not-v6") { false } else { true }, "no colon ipv6")
     t.check(if _ = parse_ipv6("2001::db8::1") { false } else { true }, "double :: ipv6")
     t.check(if _ = parse_ipv6("1:2:3:4:5:6:7::8") { false } else { true }, "too many groups with ::")
@@ -196,6 +199,7 @@ fn main: Int {
     c_v4_bare = parse_cidr("10.0.0.1") ?? panic("v4 bare")
     c_v6_0 = parse_cidr("::/0") ?? panic("v6/0")
     c_v6_32 = parse_cidr("2001:db8::/32") ?? panic("v6/32")
+    c_v6_64 = parse_cidr("2001:db8::/64") ?? panic("v6/64")
     c_v6_96 = parse_cidr("2001:db8::/96") ?? panic("v6/96")
     c_v6_bare = parse_cidr("::1") ?? panic("v6 bare")
     ip4 = parse_ip("10.0.0.1") ?? panic("ip4")
@@ -203,8 +207,9 @@ fn main: Int {
     ip6_diff = parse_ip("2001:db9::1") ?? panic("ip6_diff")
     t.check(c_v4_0.contains(ip4) && c_v4_bare.contains(ip4), "v4 CIDR contains")
     t.check(!c_v4_0.contains(ip6) && !c_v6_0.contains(ip4), "v4/v6 mismatch")
-    t.check(c_v6_0.contains(ip6) && c_v6_32.contains(ip6) && c_v6_96.contains(ip6) && !c_v6_96.contains(ip6_diff) && c_v6_bare.contains(parse_ip("::1") ?? ip6), "v6 CIDR contains")
+    t.check(c_v6_0.contains(ip6) && c_v6_32.contains(ip6) && c_v6_64.contains(ip6) && !c_v6_64.contains(ip6_diff) && c_v6_96.contains(ip6) && !c_v6_96.contains(ip6_diff) && c_v6_bare.contains(parse_ip("::1") ?? ip6), "v6 CIDR contains")
     t.check(if _ = parse_cidr("bad") { false } else { true }, "bad bare cidr")
+    t.check(if _ = parse_cidr("/24") { false } else { true }, "leading slash cidr")
     t.check(if _ = parse_cidr("10.0.0.1/33") { false } else { true }, "bad v4 prefix")
     t.check(if _ = parse_cidr("::1/129") { false } else { true }, "bad v6 prefix")
 
@@ -214,16 +219,22 @@ fn main: Int {
     t.check_eq(resolve_remote_ip("1.2.3.4", h_empty, :all, []), "1.2.3.4", ":all with no headers -> peer")
 
     h_xri = HeadersView.empty()
-    h_xri.set("x-real-ip", "5.6.7.8:443")
-    t.check_eq(resolve_remote_ip("10.0.0.1", h_xri, :all, []), "5.6.7.8", "X-Real-IP strips :port")
+    h_xri.set("x-real-ip", "5.6.7.8:1")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xri, :all, []), "5.6.7.8", "X-Real-IP strips :1 min valid port")
+    h_xri_colon0 = HeadersView.empty()
+    h_xri_colon0.set("x-real-ip", ":80")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_xri_colon0, :all, []), "10.0.0.1", "X-Real-IP leading colon rejected")
 
     h_xri_bad = HeadersView.empty()
     h_xri_bad.set("x-real-ip", "5.6.7.8:0")
     t.check_eq(resolve_remote_ip("10.0.0.1", h_xri_bad, :all, []), "10.0.0.1", "X-Real-IP port 0 rejected")
 
     h_fwd = HeadersView.empty()
-    h_fwd.set("forwarded", "proto=https, for=\"[2001:db8::1]:443\", for=\"[2001:db8::2]:bad\", for=\"[2001:db8::3]junk\", for=\"[unclosed")
-    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd, :all, []), "2001:db8::1", "Forwarded parses [v6]:port and skips bad entries")
+    h_fwd.set("forwarded", "proto=https, , for=\"[::1]:8\", for=\"[2001:db8::1]\", for=\"[2001:db8::2]:bad\", for=\"[2001:db8::3]junk\", for=\"[unclosed")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd, :all, []), "::1", "Forwarded parses [v6]:1-digit-port and skips bad entries")
+    h_fwd_bare6 = HeadersView.empty()
+    h_fwd_bare6.set("forwarded", "for=\"[2001:db8::1]\"")
+    t.check_eq(resolve_remote_ip("10.0.0.1", h_fwd_bare6, :all, []), "2001:db8::1", "Forwarded parses bare [v6] without port")
 
     // Overlong >2048 Forwarded without comma returns peer without falling through
     big_nocomma = Buf.new(2100)
@@ -271,6 +282,8 @@ fn main: Int {
   })
 
   t.test("static.av: all MIME types, prefix/dir normalization, qvalue edges, cache eviction", () {
+    t.check_eq(mime_type_for("a.HTML"), "text/html; charset=utf-8", "mime uppercase HTML")
+    t.check_eq(mime_type_for("a.AZ"), "application/octet-stream", "mime uppercase A/Z boundary")
     t.check_eq(mime_type_for("a.html"), "text/html; charset=utf-8", "mime html")
     t.check_eq(mime_type_for("a.htm"), "text/html; charset=utf-8", "mime htm")
     t.check_eq(mime_type_for("a.css"), "text/css", "mime css")
@@ -317,8 +330,12 @@ fn main: Int {
     // Accept-Encoding qvalue edges: uppercase GZIP, non-gzip br, Q=0.00, q=0.5, q=0.0.0 (malformed), q= (empty), q=abc, leading OWS
     r_q00 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "br, \t GZIP ; Q=0.00 " }])) ?? panic("q00")
     t.check(if _ = r_q00.headers().get("Content-Encoding") { false } else { true }, "Q=0.00 rejected")
-    r_q05 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0.5" }])) ?? panic("q05")
-    t.check_eq(r_q05.headers().get("Content-Encoding") ?? "", "gzip", "q=0.5 accepted")
+    r_q05 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0.9" }])) ?? panic("q05")
+    t.check_eq(r_q05.headers().get("Content-Encoding") ?? "", "gzip", "q=0.9 accepted")
+    r_qdot = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=." }])) ?? panic("qdot")
+    t.check_eq(r_qdot.headers().get("Content-Encoding") ?? "", "gzip", "q=. with zero digits not treated as zero")
+    r_q0 = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0" }])) ?? panic("q0")
+    t.check(if _ = r_q0.headers().get("Content-Encoding") { false } else { true }, "lowercase q=0 rejected")
     r_qbad = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=0.0.0" }])) ?? panic("qbad")
     t.check_eq(r_qbad.headers().get("Content-Encoding") ?? "", "gzip", "malformed q=0.0.0 not treated as zero")
     r_qemp = sm.handle(http.Request.build("GET", "/assets/a.txt", headers: [http.Header { name: "Accept-Encoding", value: "gzip;q=" }])) ?? panic("qemp")
@@ -340,6 +357,9 @@ fn main: Int {
     t.check_eq(r_dotdot.status, 403, "dotdot segment rejected 403")
 
     sm_root = StaticMount.new("/", sdir)
+    t.check_eq(sm_root.prefix, "/", "root prefix stays /")
+    sm_root_dir = StaticMount.new("/r", "/")
+    t.check_eq(sm_root_dir.root_dir, "/", "root dir / stays /")
     t.check(if r = sm_root.handle(http.Request.build("GET", "/a.txt")) { r.status == 200 } else { false }, "root StaticMount serves /a.txt")
 
     _ = fs.remove_dir_all(sdir)
