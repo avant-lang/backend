@@ -25,8 +25,5 @@ fn main {
       s.cache(cache_store, ttl: time.seconds(30))
     }
 
-  app.listen(3000, host: "127.0.0.1") else e {
-    puts("listen failed: ${e.message()}")
-    return
-  }
+  app.listen(3000, host: "127.0.0.1")
 }

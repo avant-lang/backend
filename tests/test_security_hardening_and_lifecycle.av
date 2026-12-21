@@ -223,9 +223,9 @@ fn main {
     nil
   })
 
-  t.test("listen returns BuildError on invalid unix_socket path", () {
-    app = App.new().memory("/ping")
-    listen_err = switch app.listen(0, host: "127.0.0.1", unix_socket: "/nonexistent-alumna-dir/app.sock") {
+  t.test("CompiledApp.listen returns BuildError on invalid unix_socket path", () {
+    compiled = App.new().memory("/ping").compile() else _ { panic("compile") }
+    listen_err = switch compiled.listen(0, host: "127.0.0.1", unix_socket: "/nonexistent-alumna-dir/app.sock") {
       case Void { false }
       case BuildError { true }
     }

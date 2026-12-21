@@ -22,8 +22,5 @@ fn main {
       s.before(authenticate)
     }
 
-  app.listen(3000, host: "127.0.0.1") else e {
-    puts("listen failed: ${e.message()}")
-    return
-  }
+  app.listen(3000, host: "127.0.0.1")
 }

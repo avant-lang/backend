@@ -35,7 +35,7 @@ fn main {
       ["status": "ok"]
     }
 
-  _ = app.listen(3000)
+  app.listen(3000)
 }
 ```
 
@@ -662,10 +662,10 @@ Rejects `alg: none`, non-HS256 algorithms, null/expired `exp`, future `nbf`, mis
 
 ## 5. Server Configuration and Multi-threading
 
-Start the server with `app.listen(...)` (binds to `0.0.0.0:3000` by default):
+Start the server with `app.listen(...)` (binds to `0.0.0.0:3000` by default). `app.listen(...)` compiles the app, creates database indexes, and panics with a clear message if configuration or socket binding fails; for typed `BuildError` handling (custom startup logs or exit codes), call `app.compile()` and `compiled.listen(...)` directly:
 
 ```avant
-_ = app.listen(
+app.listen(
   3000,
   host: "0.0.0.0",
   unix_socket: nil,
@@ -683,7 +683,7 @@ Because `CompiledApp`, `Service`, `Schema`, and `Rule` are Avant `const class` v
 Serve HTTP over TCP and a `0600`-permissioned Unix domain socket simultaneously (pass `port: 0` if binding an ephemeral TCP port alongside `unix_socket:`):
 
 ```avant
-_ = app.listen(3000, unix_socket: "/tmp/alumna.sock")
+app.listen(3000, unix_socket: "/tmp/alumna.sock")
 ```
 
 Requests arriving via the Unix socket automatically receive `ctx.provider == :local`, allowing JWT and session rules to bypass external auth for local administrative tooling.
@@ -819,9 +819,7 @@ fn main {
       s.before(timestamp(["created_at"]), on: :create)
     }
 
-  compiled = app.compile() else e { panic(e.message()) }
-  _ = compiled.create_indexes()
-  _ = compiled.listen(3000, loops: 4)
+  app.listen(3000, loops: 4)
 }
 ```
 

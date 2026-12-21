@@ -1022,8 +1022,12 @@ pub class App {
     unix_socket: String? = nil,
     loops: Int = 0,
     shutdown_timeout: time.Duration = time.Duration.seconds(10)
-  ): Void | BuildError {
-    compiled = self.compile()?
-    compiled.listen(port, host: host, unix_socket: unix_socket, loops: loops, shutdown_timeout: shutdown_timeout)
+  ) {
+    compiled = self.compile() else e {
+      panic("alumna: ${e.message()}")
+    }
+    compiled.listen(port, host: host, unix_socket: unix_socket, loops: loops, shutdown_timeout: shutdown_timeout) else e {
+      panic("alumna: ${e.message()}")
+    }
   }
 }
