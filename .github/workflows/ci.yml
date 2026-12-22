@@ -35,12 +35,12 @@ jobs:
 
       - name: Unit tests with coverage
         run: |
-          avant test --coverage tests/unit/
+          avant test --coverage --junit junit-unit.xml tests/unit/
           cp coverage/lcov.info coverage/unit.lcov
 
       - name: API and E2E tests with coverage
         run: |
-          avant test --coverage tests/api/
+          avant test --coverage --junit junit-api.xml tests/api/
           cp coverage/lcov.info coverage/api.lcov
 
       - name: Upload unit coverage to Codecov (soft)
@@ -62,5 +62,29 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage/api.lcov
           flags: api
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload unit test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-unit.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-unit.xml
+          flags: unit
+          report_type: test_results
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload API test analytics to Codecov (soft)
+        if: always() && hashFiles('junit-api.xml') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: junit-api.xml
+          flags: api
+          report_type: test_results
           fail_ci_if_error: false
           disable_search: true
