@@ -450,6 +450,7 @@ pub class Context {
     provider: Provider = :rest,
     id: String? = nil,
     params: ParamsView = ParamsView.empty(),
+    query_entries: Array((String, String)) = [],
     headers: HeadersView = HeadersView.empty(),
     data: Record = empty_record(),
     default_query_limit: Int? = nil,
@@ -461,7 +462,11 @@ pub class Context {
     self.remote_ip = remote_ip
     self.provider = provider
     self.id = id
-    self.params = params
+    self.params = if query_entries.size > 0 && params.entries().size == 0 {
+      ParamsView.new(query_entries)
+    } else {
+      params
+    }
     self.headers = headers
     self.data = data
     self.default_query_limit = default_query_limit
@@ -487,6 +492,13 @@ pub class Context {
   pub fn set_records(list: Array(Record)) {
     self.result = Result.many(list)
     self.result_set = true
+  }
+
+  pub fn with_query(entries: Array((String, String))): Context {
+    self.params = ParamsView.new(entries)
+    self.cached_query = nil
+    self.cached_params_version = -1
+    self
   }
 
   pub fn query: Query {

@@ -1,7 +1,7 @@
 // Built-in rules & auth stores: validate, timestamp, cors, logger, rate_limit,
 // cache, Session (cookie sessions), and HS256 JWT.
 
-import alumna.cache { Cache }
+import alumna.cache { Cache, cache_fgen_key, cache_find_key, cache_get_key }
 import alumna.context { Context, Cookie, Provider, Result, SameSite, ascii_lower }
 import alumna.error { ServiceError, StoreError }
 import alumna.json_codec
@@ -328,10 +328,6 @@ pub fn rate_limit(
 }
 
 // ---- 6. Cache Rule ----
-
-fn cache_get_key(path: String, id: String): String { "alumna:get:${path.size}:${path}:${id}" }
-fn cache_fgen_key(path: String): String { "alumna:fgen:${path}" }
-fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path.size}:${path}:${fp}" }
 
 fn read_fgen(c: Cache, path: String): Int | StoreError {
   switch c.get(cache_fgen_key(path)) {

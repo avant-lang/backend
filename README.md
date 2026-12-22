@@ -198,7 +198,7 @@ app = App.new()
   }
 ```
 
-To customize one or more methods of an existing service (such as `MemoryService` or `SqliteService`) without rewriting all six methods, chain `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, or `with_remove`:
+To customize one or more methods of an existing service (such as `MemoryService` or `SqliteService`) without rewriting all six methods, chain `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, `with_patch_where`, or `with_remove`:
 
 ```avant
 base = Service.memory(schema: user_schema)
@@ -217,9 +217,11 @@ Alumna parses URL query strings into `ctx.query`, supporting comparison operator
 GET /users?age[$gte]=18&status[$in]=active,pending&billing.plan=pro&$limit=10&$skip=5&$sort=age:-1&$select=name,age
 ```
 
-**Supported operators:** `$eq` (default), `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`.
+**Supported operators:** `$eq` (default), `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex`, `$exists`, `$contains`, plus disjunctive `$or[0][field]=val&$or[1][score][$gte]=10` groups.
 
-Because URL parameters arrive as strings, `ctx.query.typed_filters(schema)` coerces filter values against your schema into native Avant types (`Int`, `Float64`, `Bool`, `Time`, `String`), returning `400 Bad Request` on malformed values. Invalid `$limit`, `$skip`, or `$sort` directions also return `400`.
+Because URL parameters arrive as strings, `ctx.query().typed_filters(schema)` and `ctx.query().typed_or_groups(schema)` coerce filter values against your schema into native Avant types (`Int`, `Float64`, `Bool`, `Time`, `String`), returning `400 Bad Request` on malformed values or invalid regex patterns. Invalid `$limit`, `$skip`, `$or` indices, or `$sort` directions also return `400`. For programmatic or unit-test queries, pass `query_entries:` to `Context.new(...)` or chain `ctx.with_query(...)`.
+
+Distributed cache backends can inspect Alumna cache keys structurally via `alumna.parse_cache_key(key)` (`CacheKeyKind`: `:get`, `:find`, `:fgen`, `:other`) without duplicating length-prefix parsing. Services can also expose atomic conditional patches via `svc.patch_where(ctx, conds)` (implemented natively on `MemoryService` and `SqliteService`).
 
 ### Query Limit Caps
 

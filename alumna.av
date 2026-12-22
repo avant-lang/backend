@@ -2,7 +2,7 @@
 // Usage: `import alumna { App, Schema, Context, ServiceError }`
 
 pub import alumna.app { App, CompiledApp, MountedService, PeriodicJob, ServiceConfig }
-pub import alumna.cache { Cache, MemoryCache }
+pub import alumna.cache { Cache, CacheKeyKind, MemoryCache, ParsedCacheKey, parse_cache_key }
 pub import alumna.connections { Connections, MemoryConnections, PushSocket, ws_push_socket }
 pub import alumna.context { CallHandler, Context, Cookie, HeadersView, HttpOverrides, ParamsView, Phase, Provider, Result, SameSite, Scope, ascii_lower }
 pub import alumna.engine { BeforeOutcome, CompiledPipelines, MethodPipeline, Rule, RuleSet, ScopeSpec }
