@@ -349,11 +349,7 @@ fn cache_wrap(raw: Bytes, compress_above: Int): Bytes {
       if comp.size + 5 < raw.size {
         out = Buf.new(5 + comp.size)
         out.push_byte(cache_flag_lz4)
-        n = raw.size
-        out.push_byte(n & 255)
-        out.push_byte((n >> 8) & 255)
-        out.push_byte((n >> 16) & 255)
-        out.push_byte((n >> 24) & 255)
+        out.push_i32_le(raw.size)
         out.push_bytes(comp)
         return out.to_bytes()
       }
