@@ -627,8 +627,17 @@ app = App.new().memory("/posts", schema: post_schema) (s) {
 }
 ```
 
+For lower cache memory usage and faster serialization (for example with Redis), pass `format: :msgpack` and an optional adaptive LZ4 compression threshold `compress_above:` (in bytes):
+
+```avant
+app = App.new().memory("/posts", schema: post_schema) (s) {
+  s.cache(c, ttl: time.seconds(30), format: :msgpack, compress_above: 256)
+}
+```
+
 - **`get` caching:** Keyed by `alumna:get:<path>:<id>`. Writes populate/update the key; `remove` deletes it; misses fill via `set_nx` so concurrent writes are never overwritten.
 - **`find` caching:** Keyed by `alumna:find:<generation>:<path>:<query-fingerprint>` using an order-invariant query hash and a non-TTL generation counter (`alumna:fgen:<path>`) bumped on every write.
+- **Format & adaptive LZ4:** Defaults to `format: :json` (`compress_above: 0`) so values stay human-inspectable. Setting `format: :msgpack` encodes records as compact binary MessagePack; setting `compress_above: N` (e.g., `256`) wraps payloads `>= N` bytes with raw LZ4 whenever compression shrinks the entry, skipping compression on small or incompressible values.
 - **Internal calls:** Skipped on reads by default (`skip_providers: [:internal]`) while internal writes still update keys and bump generations.
 - **Store errors:** Backing `StoreError` returns `500` rather than silently falling through.
 

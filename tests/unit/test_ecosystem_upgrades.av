@@ -1,13 +1,15 @@
 // Unit tests for structured Cache keys, extended query operators
 // ($regex, $exists, $contains, $or), Service.patch_where, and Context query convenience.
 
-import alumna { AnyData, Context, MemoryService, Query, Record, Schema, Service, ServiceError, SqliteService, TypedCondition, parse_cache_key }
+import alumna { AnyData, App, AppClient, BuildError, Cache, CacheFormat, CodecError, Context, MemoryService, Query, Record, Schema, Service, ServiceError, SqliteService, TypedCondition, dig_int, dig_str, parse_cache_key }
 import alumna.cache { cache_fgen_key, cache_find_key, cache_get_key }
+import alumna.msgpack
 import std.fs
 import std.testing
+import std.time
 
 fn main: Int {
-  t = testing.Test.new()
+  t = std.testing.Test.new()
 
   t.test("parse_cache_key parses get, find, fgen, and other keys", () {
     gk = cache_get_key("/api/users", "42")
@@ -148,6 +150,121 @@ fn main: Int {
     switch act.patch_where(Context.new("/act", :patch, id: "1"), empty_cond) {
       case e: ServiceError { t.check_eq(e.status, 405, "unsupported patch_where returns 405") }
       else { t.fail("expected 405") }
+    }
+    nil
+  })
+
+  t.test("cache rule supports :msgpack format and adaptive LZ4 compress_above", () {
+    sc = Schema.new().str("title").str("body").int("views")
+
+    // 1. MessagePack without compression (compress_above: 0)
+    c_mp = Cache.memory()
+    app_mp = App.new().memory("/posts", schema: sc) (s) {
+      s.cache(c_mp, ttl: time.Duration.seconds(30), format: :msgpack)
+    }
+    compiled_mp = app_mp.compile() else e { panic(e.message()) }
+    cli_mp = AppClient.new(compiled_mp)
+    r1 = cli_mp.post("/posts", ["title": "Hello", "body": "World", "views": 42])
+    t.check_eq(r1.status(), 201, "msgpack create 201")
+    rec1 = r1.json_record() else e { panic(e.message()) }
+    id1 = dig_str(rec1, "id") ?? ""
+    // Stored bytes must be valid MessagePack (not JSON starting with '{')
+    stored1 = switch c_mp.get(cache_get_key("/posts", id1)) {
+      case bs: Bytes { bs }
+      else { panic("expected cached get entry") }
+    }
+    t.check(stored1.size > 0 && stored1[0] != 123, "msgpack cache entry is binary, not JSON")
+    // Cache hit on :get
+    g1 = cli_mp.get("/posts/${id1}")
+    t.check_eq(g1.status(), 200, "msgpack cached get 200")
+    grec1 = g1.json_record() else e { panic(e.message()) }
+    t.check_eq(dig_int(grec1, "views") ?? 0, 42, "msgpack cached get preserves Int")
+    // Cache miss -> populate -> hit on :find
+    f1 = cli_mp.get("/posts")
+    t.check_eq(f1.status(), 200, "msgpack find populate 200")
+    f2 = cli_mp.get("/posts")
+    t.check_eq(f2.status(), 200, "msgpack find cache hit 200")
+    flist = f2.json_records() else e { panic(e.message()) }
+    t.check_eq(flist.size, 1, "msgpack find cache hit returns 1 record")
+
+    // 2. MessagePack + adaptive LZ4 (compress_above: 256)
+    c_lz4 = Cache.memory()
+    app_lz4 = App.new().memory("/articles", schema: sc) (s) {
+      s.cache(c_lz4, ttl: time.Duration.seconds(30), format: :msgpack, compress_above: 256)
+    }
+    compiled_lz4 = app_lz4.compile() else e { panic(e.message()) }
+    cli_lz4 = AppClient.new(compiled_lz4)
+
+    // Small record (< 256 bytes) -> stored with 0x00 raw header
+    rs = cli_lz4.post("/articles", ["title": "Short", "body": "Tiny", "views": 1])
+    t.check_eq(rs.status(), 201, "lz4 small create 201")
+    rs_rec = rs.json_record() else e { panic(e.message()) }
+    ids = dig_str(rs_rec, "id") ?? ""
+    raw_small = switch c_lz4.get(cache_get_key("/articles", ids)) {
+      case bs: Bytes { bs }
+      else { panic("expected small cached entry") }
+    }
+    t.check_eq(raw_small[0], 0, "small payload below threshold uses raw 0x00 header")
+    gs = cli_lz4.get("/articles/${ids}")
+    t.check_eq(gs.status(), 200, "lz4 small get hit 200")
+
+    // Large repetitive record (>= 256 bytes) -> stored with 0x01 LZ4 header and smaller than raw
+    long_body = "Alumna Backend cache payload with repeated fields and structure. ".repeat(16)
+    rl = cli_lz4.post("/articles", ["title": "Long", "body": long_body, "views": 99])
+    t.check_eq(rl.status(), 201, "lz4 large create 201")
+    rl_rec = rl.json_record() else e { panic(e.message()) }
+    idl = dig_str(rl_rec, "id") ?? ""
+    raw_large = switch c_lz4.get(cache_get_key("/articles", idl)) {
+      case bs: Bytes { bs }
+      else { panic("expected large cached entry") }
+    }
+    t.check_eq(raw_large[0], 1, "large repetitive payload uses LZ4 0x01 header")
+    t.check(raw_large.size < long_body.size, "LZ4 compressed entry is smaller than raw body")
+    gl = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl.status(), 200, "lz4 large get hit 200")
+    glrec = gl.json_record() else e { panic(e.message()) }
+    t.check_eq(dig_str(glrec, "body") ?? "", long_body, "lz4 large get roundtrips exact body")
+
+    // Multi-record :find page with LZ4
+    fl1 = cli_lz4.get("/articles")
+    t.check_eq(fl1.status(), 200, "lz4 find populate 200")
+    fl2 = cli_lz4.get("/articles")
+    t.check_eq(fl2.status(), 200, "lz4 find hit 200")
+    fl2_recs = fl2.json_records() else e { panic(e.message()) }
+    t.check_eq(fl2_recs.size, 2, "lz4 find hit returns 2 records")
+
+    // Corrupt LZ4 / unknown flag frame -> treated as cache miss, evicted, falls through to service
+    bad_buf = Buf.new(6)
+    bad_buf.push_byte(1)
+    bad_buf.push_byte(244)
+    bad_buf.push_byte(1)
+    bad_buf.push_byte(0)
+    bad_buf.push_byte(0)
+    bad_buf.push_byte(255)
+    _ = c_lz4.set(cache_get_key("/articles", idl), bad_buf.to_bytes(), time.Duration.seconds(30))
+    gl_corrupt = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl_corrupt.status(), 200, "corrupt LZ4 cache entry evicts and falls back to service")
+
+    bad_flag = Buf.new(2)
+    bad_flag.push_byte(99)
+    bad_flag.push_byte(0)
+    _ = c_lz4.set(cache_get_key("/articles", idl), bad_flag.to_bytes(), time.Duration.seconds(30))
+    gl_flag = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl_flag.status(), 200, "unknown flag cache entry evicts and falls back to service")
+
+    // Negative compress_above produces BuildError on ServiceConfig.cache
+    bad_app = App.new().memory("/bad", schema: sc) (s) {
+      s.cache(c_lz4, compress_above: -1)
+    }
+    switch bad_app.compile() {
+      case BuildError { t.check(true, "negative compress_above returns BuildError") }
+      else { t.fail("expected BuildError for negative compress_above") }
+    }
+
+    // Direct msgpack.decode_records error paths
+    switch msgpack.decode_records("not-an-array".bytes) {
+      case CodecError { t.check(true, "decode_records rejects non-array") }
+      else { t.fail("expected CodecError") }
     }
     nil
   })

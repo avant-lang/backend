@@ -207,6 +207,27 @@ pub fn decode_record(data: Bytes): Record | CodecError {
   }
 }
 
+pub fn decode_records(data: Bytes): Array(Record) | CodecError {
+  u = msgpack.unpacker(data)
+  count = switch u.read_array_len() {
+    case n: Int { n }
+    case e: msgpack.MsgPackError { return mp_err_to_codec(e) }
+  }
+  if count > max_container_items {
+    return CodecError { msg: "Malformed MessagePack: array size exceeds limit" }
+  }
+  out: Array(Record) = []
+  for _i in 0..count {
+    _ = _i
+    rec = read_map(u, 1)?
+    out.push(rec)
+  }
+  if u.remaining() != 0 {
+    return CodecError { msg: "Malformed MessagePack: trailing bytes" }
+  }
+  out
+}
+
 // Applies a MessagePack-encoded patch map atomically onto `target` without
 // allocating an intermediate Hash. Always applies `$unset` before field
 // assignments (order-independent), preserves `id`, and leaves `target`
