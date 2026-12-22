@@ -920,6 +920,18 @@ Server pinned to 8 cores (`taskset -c 0-7`) and load generator pinned to 8 separ
 | `MemoryService` `PATCH /:id` | `100,735` | partial update + schema validation |
 | `SqliteService` `GET /:id` (4 WAL readers) | `167,818` | concurrent `PRAGMA query_only=ON` reader pool |
 
+### Cache Format Comparison (`alumna.cache` over Redis 7)
+
+Measured with `alumna-redis` (`bench/bench_cache_formats.av`, 1,000 cached `:get` records + 200 cached 50-record `:find` pages = 1,201 Redis keys, median of 3 rounds against live Docker `redis:7-alpine`):
+
+| Cache Format | `:get` Hit (ops/s) | `:find` 50-Rec Hit (ops/s) | `:find` Entry Size | Redis Dataset Delta (1,201 keys) | Client Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `:json` (default, `compress_above: 0`) | 9,289 | 1,983 | 15,981 B | 3.65 MiB (1.00×) | 9.95 MiB |
+| `:msgpack` (`compress_above: 0`) | 9,205 (-0.9%) | **2,456 (+23.9%)** | 14,123 B (-11.6%) | 3.21 MiB (-12.0%) | 9.77 MiB |
+| `:msgpack` + LZ4 (`compress_above: 256`) | 8,537 (-8.1%) | **2,512 (+26.7%)** | **1,885 B (-88.2%)** | **0.87 MiB (-76.2%, 4.20× less RAM)** | 10.36 MiB |
+
+`:json` stays human-inspectable in `redis-cli` and fastest for tiny single-record `:get` hits; `:msgpack` + `compress_above: 256` trades ~8% on small `:get` hits for **4.20× less Redis RAM** and **+26.7% faster** multi-record `:find` cache hits.
+
 ---
 
 ## Examples
