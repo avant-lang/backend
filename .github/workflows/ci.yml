@@ -34,7 +34,33 @@ jobs:
         run: avant check examples/*.av
 
       - name: Unit tests with coverage
-        run: avant test --coverage tests/unit/
+        run: |
+          avant test --coverage tests/unit/
+          cp coverage/lcov.info coverage/unit.lcov
 
-      - name: API and E2E tests
-        run: avant test tests/api/
+      - name: API and E2E tests with coverage
+        run: |
+          avant test --coverage tests/api/
+          cp coverage/lcov.info coverage/api.lcov
+
+      - name: Upload unit coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/unit.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/unit.lcov
+          flags: unit
+          fail_ci_if_error: false
+          disable_search: true
+
+      - name: Upload API coverage to Codecov (soft)
+        if: always() && hashFiles('coverage/api.lcov') != ''
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/api.lcov
+          flags: api
+          fail_ci_if_error: false
+          disable_search: true
