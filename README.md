@@ -198,7 +198,7 @@ app = App.new()
   }
 ```
 
-To customize one or more methods of an existing service (such as `MemoryService` or `SqliteService`) without rewriting all six methods, chain `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, or `with_remove`:
+To customize one or more methods of an existing service (such as `MemoryService` or `SqliteService`) without rewriting all six methods, chain `with_find`, `with_get`, `with_create`, `with_update`, `with_patch`, `with_patch_where`, or `with_remove`:
 
 ```avant
 base = Service.memory(schema: user_schema)
@@ -217,9 +217,11 @@ Alumna parses URL query strings into `ctx.query`, supporting comparison operator
 GET /users?age[$gte]=18&status[$in]=active,pending&billing.plan=pro&$limit=10&$skip=5&$sort=age:-1&$select=name,age
 ```
 
-**Supported operators:** `$eq` (default), `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`.
+**Supported operators:** `$eq` (default), `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex`, `$exists`, `$contains`, plus disjunctive `$or[0][field]=val&$or[1][score][$gte]=10` groups.
 
-Because URL parameters arrive as strings, `ctx.query.typed_filters(schema)` coerces filter values against your schema into native Avant types (`Int`, `Float64`, `Bool`, `Time`, `String`), returning `400 Bad Request` on malformed values. Invalid `$limit`, `$skip`, or `$sort` directions also return `400`.
+Because URL parameters arrive as strings, `ctx.query().typed_filters(schema)` and `ctx.query().typed_or_groups(schema)` coerce filter values against your schema into native Avant types (`Int`, `Float64`, `Bool`, `Time`, `String`), returning `400 Bad Request` on malformed values or invalid regex patterns. Invalid `$limit`, `$skip`, `$or` indices, or `$sort` directions also return `400`. For programmatic or unit-test queries, pass `query_entries:` to `Context.new(...)` or chain `ctx.with_query(...)`.
+
+Distributed cache backends can inspect Alumna cache keys structurally via `alumna.parse_cache_key(key)` (`CacheKeyKind`: `:get`, `:find`, `:fgen`, `:other`) without duplicating length-prefix parsing. Services can also expose atomic conditional patches via `svc.patch_where(ctx, conds)` (implemented natively on `MemoryService` and `SqliteService`).
 
 ### Query Limit Caps
 
@@ -625,8 +627,17 @@ app = App.new().memory("/posts", schema: post_schema) (s) {
 }
 ```
 
+For lower cache memory usage and faster serialization (for example with Redis), pass `format: :msgpack` and an optional adaptive LZ4 compression threshold `compress_above:` (in bytes):
+
+```avant
+app = App.new().memory("/posts", schema: post_schema) (s) {
+  s.cache(c, ttl: time.seconds(30), format: :msgpack, compress_above: 256)
+}
+```
+
 - **`get` caching:** Keyed by `alumna:get:<path>:<id>`. Writes populate/update the key; `remove` deletes it; misses fill via `set_nx` so concurrent writes are never overwritten.
 - **`find` caching:** Keyed by `alumna:find:<generation>:<path>:<query-fingerprint>` using an order-invariant query hash and a non-TTL generation counter (`alumna:fgen:<path>`) bumped on every write.
+- **Format & adaptive LZ4:** Defaults to `format: :json` (`compress_above: 0`) so values stay human-inspectable. Setting `format: :msgpack` encodes records as compact binary MessagePack; setting `compress_above: N` (e.g., `256`) wraps payloads `>= N` bytes with raw LZ4 whenever compression shrinks the entry, skipping compression on small or incompressible values.
 - **Internal calls:** Skipped on reads by default (`skip_providers: [:internal]`) while internal writes still update keys and bump generations.
 - **Store errors:** Backing `StoreError` returns `500` rather than silently falling through.
 
@@ -908,6 +919,18 @@ Server pinned to 8 cores (`taskset -c 0-7`) and load generator pinned to 8 separ
 | `MemoryService` `POST /` | `138,961` | schema validation + timestamp + ID generation |
 | `MemoryService` `PATCH /:id` | `100,735` | partial update + schema validation |
 | `SqliteService` `GET /:id` (4 WAL readers) | `167,818` | concurrent `PRAGMA query_only=ON` reader pool |
+
+### Cache Format Comparison (`alumna.cache` over Redis 7)
+
+Measured with `alumna-redis` (`bench/bench_cache_formats.av`, 1,000 cached `:get` records + 200 cached 50-record `:find` pages = 1,201 Redis keys, median of 3 rounds against live Docker `redis:7-alpine`):
+
+| Cache Format | `:get` Hit (ops/s) | `:find` 50-Rec Hit (ops/s) | `:find` Entry Size | Redis Dataset Delta (1,201 keys) | Client Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `:json` (default, `compress_above: 0`) | 9,289 | 1,983 | 15,981 B | 3.65 MiB (1.00×) | 9.95 MiB |
+| `:msgpack` (`compress_above: 0`) | 9,205 (-0.9%) | **2,456 (+23.9%)** | 14,123 B (-11.6%) | 3.21 MiB (-12.0%) | 9.77 MiB |
+| `:msgpack` + LZ4 (`compress_above: 256`) | 8,537 (-8.1%) | **2,512 (+26.7%)** | **1,885 B (-88.2%)** | **0.87 MiB (-76.2%, 4.20× less RAM)** | 10.36 MiB |
+
+`:json` stays human-inspectable in `redis-cli` and fastest for tiny single-record `:get` hits; `:msgpack` + `compress_above: 256` trades ~8% on small `:get` hits for **4.20× less Redis RAM** and **+26.7% faster** multi-record `:find` cache hits.
 
 ---
 

@@ -8,8 +8,11 @@ import alumna.msgpack
 import alumna.query { Op, SortKey, TypedCondition }
 import alumna.schema { IndexDef, Method, Schema }
 import alumna.types { AnyData, Record, clone_record, dig, empty_record, normalize_any, normalize_record }
+import std.regex
 import std.sync
 import std.time
+
+pub type PatchWhereFn = fn(Context, Hash(String, Array(TypedCondition))): Record? | ServiceError
 
 pub const class Service {
   pub schema: Schema?
@@ -22,6 +25,7 @@ pub const class Service {
   pub create_indexes_fn: fn(): Void | ServiceError
   pub close_fn: fn()
   pub singleton_find: Bool
+  pub patch_where_fn: PatchWhereFn?
 
   pub fn initialize(
     self.schema,
@@ -33,10 +37,12 @@ pub const class Service {
     self.remove_fn,
     self.create_indexes_fn,
     close_fn: fn() =() { },
-    singleton_find: Bool = false
+    singleton_find: Bool = false,
+    patch_where_fn: PatchWhereFn? = nil
   ) {
     self.close_fn = close_fn
     self.singleton_find = singleton_find
+    self.patch_where_fn = patch_where_fn
   }
 
   pub fn self.memory(schema: Schema? = nil): Service {
@@ -120,27 +126,27 @@ pub const class Service {
   }
 
   pub fn with_find(f: fn(Context): Array(Record) | ServiceError): Service {
-    Service.new(self.schema, f, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn)
+    Service.new(self.schema, f, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn with_get(f: fn(Context): Record? | ServiceError): Service {
-    Service.new(self.schema, self.find_fn, f, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find)
+    Service.new(self.schema, self.find_fn, f, self.create_fn, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn with_create(f: fn(Context): Record | ServiceError): Service {
-    Service.new(self.schema, self.find_fn, self.get_fn, f, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find)
+    Service.new(self.schema, self.find_fn, self.get_fn, f, self.update_fn, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn with_update(f: fn(Context): Record | ServiceError): Service {
-    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, f, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find)
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, f, self.patch_fn, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn with_patch(f: fn(Context): Record | ServiceError): Service {
-    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, f, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find)
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, f, self.remove_fn, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn with_remove(f: fn(Context): Void | ServiceError): Service {
-    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, f, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find)
+    Service.new(self.schema, self.find_fn, self.get_fn, self.create_fn, self.update_fn, self.patch_fn, f, self.create_indexes_fn, self.close_fn, singleton_find: self.singleton_find, patch_where_fn: self.patch_where_fn)
   }
 
   pub fn create_indexes: Void | ServiceError {
@@ -149,6 +155,29 @@ pub const class Service {
 
   pub fn close {
     (self.close_fn)()
+  }
+
+  pub fn patch_where(ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
+    if pw = self.patch_where_fn {
+      return (pw)(ctx, conds)
+    }
+    ServiceError.method_not_allowed("patch_where is not supported by this service")
+  }
+
+  pub fn with_patch_where(f: PatchWhereFn): Service {
+    Service.new(
+      self.schema,
+      self.find_fn,
+      self.get_fn,
+      self.create_fn,
+      self.update_fn,
+      self.patch_fn,
+      self.remove_fn,
+      self.create_indexes_fn,
+      self.close_fn,
+      singleton_find: self.singleton_find,
+      patch_where_fn: f
+    )
   }
 
   pub fn call_method(ctx: Context): Result | ServiceError {
@@ -374,10 +403,82 @@ fn match_single(val: AnyData, op: Op, target: AnyData): Bool {
         else { true }
       }
     }
+    case regex_op {
+      pat = switch target {
+        case s: String { s }
+        else { return false }
+      }
+      txt = switch val {
+        case s: String { s }
+        else { return false }
+      }
+      if re = regex.Regex.compile(pat, match_limit: 10000, depth_limit: 1000, heap_limit: 1048576) {
+        defer re.close()
+        m = re.try_find(txt) else _ { return false }
+        return !m.is_nil()
+      }
+      false
+    }
+    case exists_op {
+      want = switch target {
+        case b: Bool { b }
+        else { false }
+      }
+      is_present = switch val {
+        case nil { false }
+        else { true }
+      }
+      is_present == want
+    }
+    case contains_op {
+      needle = switch target {
+        case s: String { s }
+        else { return false }
+      }
+      switch val {
+        case s: String { s.contains(needle) }
+        else { false }
+      }
+    }
   }
 }
 
+fn has_field_path(rec: Record, field: String): Bool {
+  if !field.contains(".") {
+    return rec.has(field)
+  }
+  parts = field.split(".")
+  cur: AnyData = rec
+  for i in 0..parts.size {
+    seg = parts[i]
+    switch cur {
+      case h: Hash(String, AnyData) {
+        if !h.has(seg) {
+          return false
+        }
+        if i == parts.size - 1 {
+          return true
+        }
+        if nxt = h.get(seg) {
+          cur = nxt
+        } else {
+          cur = nil
+        }
+      }
+      else { return false }
+    }
+  }
+  false
+}
+
 pub fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool {
+  if cond.op == :exists_op {
+    want = switch cond.val {
+      case b: Bool { b }
+      else { false }
+    }
+    return has_field_path(rec, field) == want
+  }
   val = dig(rec, field)
   switch val {
     case arr: Array(AnyData) {
@@ -388,6 +489,14 @@ pub fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool
           }
         }
         return true
+      }
+      if cond.op == :contains_op {
+        for elem in arr {
+          if any_eq(elem, cond.val) || match_single(elem, cond.op, cond.val) {
+            return true
+          }
+        }
+        return false
       }
       for elem in arr {
         if match_single(elem, cond.op, cond.val) {
@@ -400,6 +509,30 @@ pub fn matches_condition(rec: Record, field: String, cond: TypedCondition): Bool
       match_single(val, cond.op, cond.val)
     }
   }
+}
+
+pub fn matches_filters(rec: Record, filters: Hash(String, Array(TypedCondition))): Bool {
+  for fk in filters.keys() {
+    conds = filters.get(fk) ?? []
+    for cond in conds {
+      if !matches_condition(rec, fk, cond) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+pub fn matches_or_groups(rec: Record, or_groups: Array(Hash(String, Array(TypedCondition)))): Bool {
+  if or_groups.size == 0 {
+    return true
+  }
+  for grp in or_groups {
+    if matches_filters(rec, grp) {
+      return true
+    }
+  }
+  false
 }
 
 fn cmp_records(a: Record, b: Record, sort_keys: Array(SortKey)): Int {
@@ -663,26 +796,13 @@ pub const class MemoryService {
   pub fn find(ctx: Context): Array(Record) | ServiceError {
     q = ctx.query()
     filters = q.typed_filters(self.schema)?
+    or_groups = q.typed_or_groups(self.schema)?
     packed = self.state.with (st): Bytes { st.pack_all() }
     all = unpack_all(packed)
 
     matched: Array(Record) = []
-    fkeys = filters.keys()
     for rec in all {
-      ok = true
-      for fk in fkeys {
-        conds = filters.get(fk) ?? []
-        for cond in conds {
-          if !matches_condition(rec, fk, cond) {
-            ok = false
-            break
-          }
-        }
-        if !ok {
-          break
-        }
-      }
-      if ok {
+      if matches_filters(rec, filters) && matches_or_groups(rec, or_groups) {
         matched.push(rec)
       }
     }
@@ -885,6 +1005,53 @@ pub const class MemoryService {
     nil
   }
 
+  pub fn patch_where(ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
+    id = ctx.id ?? return ServiceError.bad_request("missing resource id")
+    raw_delta = if b = msgpack.encode_record(ctx.data) { b } else e {
+      return ServiceError.bad_request(e.message())
+    }
+    res = self.state.with (st): MemOpResult {
+      ent = st.store.get(id) ?? return MemOpResult { ok: false, data: "".bytes, err_status: 404, err_msg: "Not found" }
+      merged = if r = msgpack.decode_record(ent.data) {
+        r
+      } else _ {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 500, err_msg: "failed to decode stored record" }
+      }
+      if !matches_filters(merged, conds) {
+        return MemOpResult { ok: true, data: "".bytes }
+      }
+      msgpack.apply_patch_record(merged, raw_delta) else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      merged["id"] = id
+      enc = if b = msgpack.encode_record(merged) { b } else e {
+        return MemOpResult { ok: false, data: "".bytes, err_status: 400, err_msg: e.message() }
+      }
+      if self.unique_specs.size > 0 {
+        dchk = st.check_uniques(self.unique_specs, enc, id)
+        if dchk.err_status != 0 {
+          return MemOpResult { ok: false, data: "".bytes, err_status: dchk.err_status, err_msg: dchk.err_msg }
+        }
+        if dup = dchk.dup {
+          return MemOpResult { ok: false, data: "".bytes, err_status: 422, err_msg: "Duplicate value for '${dup}'", err_field: dup }
+        }
+      }
+      st.store[id] = MemEntry { ver: ent.ver + 1, data: enc }
+      MemOpResult { ok: true, data: enc }
+    }
+    if !res.ok {
+      return mem_err(res)
+    }
+    if res.data.size == 0 {
+      return nil
+    }
+    if rec = msgpack.decode_record(res.data) {
+      return rec
+    } else _ {
+      return ServiceError.internal("failed to decode patched record")
+    }
+  }
+
   pub fn to_service: Service {
     m = self
     Service.new(
@@ -895,7 +1062,10 @@ pub const class MemoryService {
       (ctx: Context): Record | ServiceError { m.update(ctx) },
       (ctx: Context): Record | ServiceError { m.patch(ctx) },
       (ctx: Context): Void | ServiceError { m.remove(ctx) },
-      (): Void | ServiceError { m.create_indexes() }
+      (): Void | ServiceError { m.create_indexes() },
+      patch_where_fn: (ctx: Context, conds: Hash(String, Array(TypedCondition))): Record? | ServiceError {
+        m.patch_where(ctx, conds)
+      }
     )
   }
 }

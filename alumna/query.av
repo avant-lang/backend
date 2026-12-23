@@ -6,6 +6,7 @@ import alumna.error { ServiceError }
 import alumna.schema { FieldType, Schema }
 import alumna.types { AnyData }
 import std.digest
+import std.regex
 import std.time
 
 pub enum Op {
@@ -17,6 +18,9 @@ pub enum Op {
   lte
   in_op
   nin
+  regex_op
+  exists_op
+  contains_op
 
   pub fn to_s: String {
     switch self {
@@ -28,6 +32,9 @@ pub enum Op {
       case lte { "$lte" }
       case in_op { "$in" }
       case nin { "$nin" }
+      case regex_op { "$regex" }
+      case exists_op { "$exists" }
+      case contains_op { "$contains" }
     }
   }
 }
@@ -71,8 +78,50 @@ fn parse_bracket_op(raw_key: String): ParsedKey {
     if op_str == "$lte" { return ParsedKey { field: field, op: :lte } }
     if op_str == "$in" { return ParsedKey { field: field, op: :in_op } }
     if op_str == "$nin" { return ParsedKey { field: field, op: :nin } }
+    if op_str == "$regex" { return ParsedKey { field: field, op: :regex_op } }
+    if op_str == "$exists" { return ParsedKey { field: field, op: :exists_op } }
+    if op_str == "$contains" { return ParsedKey { field: field, op: :contains_op } }
   }
   ParsedKey { field: raw_key, op: :eq }
+}
+
+struct OrKey {
+  pub idx: Int
+  pub field: String
+  pub op: Op
+}
+
+// Parses `$or[0][field]` or `$or[0][field][$gt]` into (idx, field, op).
+fn parse_or_key(raw_key: String): OrKey? {
+  if !raw_key.starts_with("$or[") {
+    return nil
+  }
+  close1 = raw_key.find("]", 4) ?? return nil
+  idx = raw_key[4..close1].to_i() ?? return nil
+  if idx < 0 || idx > 64 {
+    return nil
+  }
+  rest_start = close1 + 1
+  if rest_start >= raw_key.size || raw_key[rest_start] != 91 {
+    return nil
+  }
+  close2 = raw_key.find("]", rest_start + 1) ?? return nil
+  field = raw_key[(rest_start + 1)..close2]
+  if field.size == 0 {
+    return nil
+  }
+  after2 = close2 + 1
+  if after2 == raw_key.size {
+    return OrKey { idx: idx, field: field, op: :eq }
+  }
+  if raw_key[after2] == 91 && raw_key[raw_key.size - 1] == 93 {
+    op_str = raw_key[(after2 + 1)..(raw_key.size - 1)]
+    pk = parse_bracket_op("x[${op_str}]")
+    if pk.field == "x" {
+      return OrKey { idx: idx, field: field, op: pk.op }
+    }
+  }
+  nil
 }
 
 fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
@@ -110,6 +159,7 @@ fn coerce_scalar(raw: String, kind: FieldType): AnyData | ServiceError {
 
 pub class Query {
   pub filters: Hash(String, Array(RawCondition)) = Hash(String, Array(RawCondition)).new()
+  pub or_groups: Array(Hash(String, Array(RawCondition))) = []
   pub limit: Int? = nil
   pub skip: Int? = nil
   pub sort: Array(SortKey) = []
@@ -189,6 +239,20 @@ pub class Query {
             q.select.push(trimmed)
           }
         }
+      } else if k.starts_with("$or[") {
+        if ok = parse_or_key(k) {
+          while q.or_groups.size <= ok.idx {
+            q.or_groups.push(Hash(String, Array(RawCondition)).new())
+          }
+          grp = q.or_groups[ok.idx]
+          list = grp.get(ok.field) ?? []
+          list.push(RawCondition { op: ok.op, raw: v })
+          grp[ok.field] = list
+        } else {
+          if _ = q.parse_error { } else {
+            q.parse_error = ServiceError.bad_request("invalid $or filter key: '${k}'")
+          }
+        }
       } else if k.starts_with("$") {
         // Ignore unknown reserved $ parameters
       } else {
@@ -222,69 +286,37 @@ pub class Query {
     if err = self.parse_error {
       return err
     }
-    out = Hash(String, Array(TypedCondition)).new()
-    for field in self.filters.keys() {
-      target_kind: FieldType = :str
-      if sc = schema {
-        if fd = sc.find_field(field) {
-          if fd.kind == :array {
-            target_kind = fd.element_type ?? :str
-          } else {
-            target_kind = fd.kind
-          }
-        }
+    coerce_filter_map(self.filters, schema)
+  }
+
+  pub fn typed_or_groups(schema: Schema?): Array(Hash(String, Array(TypedCondition))) | ServiceError {
+    if err = self.parse_error {
+      return err
+    }
+    out: Array(Hash(String, Array(TypedCondition))) = []
+    for grp in self.or_groups {
+      if grp.size == 0 {
+        continue
       }
-      raws = self.filters.get(field) ?? []
-      tlist: Array(TypedCondition) = []
-      for rc in raws {
-        if rc.op == :in_op || rc.op == :nin {
-          vals: Array(AnyData) = []
-          for part in rc.raw.split(",") {
-            switch coerce_scalar(part, target_kind) {
-              case e: ServiceError { return e }
-              case v: Bool { vals.push(v) }
-              case v: Int { vals.push(v) }
-              case v: Float64 { vals.push(v) }
-              case v: String { vals.push(v) }
-              case v: time.Time { vals.push(v) }
-              else { }
-            }
-          }
-          tlist.push(TypedCondition { op: rc.op, val: vals })
-        } else {
-          switch coerce_scalar(rc.raw, target_kind) {
-            case e: ServiceError { return e }
-            case v: Bool { tlist.push(TypedCondition { op: rc.op, val: v }) }
-            case v: Int { tlist.push(TypedCondition { op: rc.op, val: v }) }
-            case v: Float64 { tlist.push(TypedCondition { op: rc.op, val: v }) }
-            case v: String { tlist.push(TypedCondition { op: rc.op, val: v }) }
-            case v: time.Time { tlist.push(TypedCondition { op: rc.op, val: v }) }
-            else { }
-          }
-        }
-      }
-      out[field] = tlist
+      typed_grp = coerce_filter_map(grp, schema)?
+      out.push(typed_grp)
     }
     out
   }
 
   pub fn fingerprint: String {
     buf = Buf.new()
-    fkeys = self.filters.keys()
-    fkeys.sort()
-    buf.push_str("f:${fkeys.size}:")
-    for fk in fkeys {
-      buf.push_str("${fk.size}:${fk}:")
-      conds = self.filters.get(fk) ?? []
-      buf.push_str("${conds.size}:")
-      tokens: Array(String) = []
-      for rc in conds {
-        op_s = rc.op.to_s()
-        tokens.push("${op_s.size}:${op_s}:${rc.raw.size}:${rc.raw};")
+    append_filter_map_fp(buf, "f", self.filters)
+    non_empty_or: Array(Hash(String, Array(RawCondition))) = []
+    for grp in self.or_groups {
+      if grp.size > 0 {
+        non_empty_or.push(grp)
       }
-      tokens.sort()
-      for tok in tokens {
-        buf.push_str(tok)
+    }
+    if non_empty_or.size > 0 {
+      buf.push_str(";o:${non_empty_or.size}:")
+      for grp in non_empty_or {
+        append_filter_map_fp(buf, "g", grp)
       }
     }
     buf.push_str("l:")
@@ -306,4 +338,103 @@ pub class Query {
     }
     digest.sha256_hex(buf.to_bytes())
   }
+}
+
+fn append_filter_map_fp(buf: Buf, tag: String, fmap: Hash(String, Array(RawCondition))) {
+  fkeys = fmap.keys()
+  fkeys.sort()
+  buf.push_str("${tag}:${fkeys.size}:")
+  for fk in fkeys {
+    buf.push_str("${fk.size}:${fk}:")
+    conds = fmap.get(fk) ?? []
+    buf.push_str("${conds.size}:")
+    tokens: Array(String) = []
+    for rc in conds {
+      op_s = rc.op.to_s()
+      tokens.push("${op_s.size}:${op_s}:${rc.raw.size}:${rc.raw};")
+    }
+    tokens.sort()
+    for tok in tokens {
+      buf.push_str(tok)
+    }
+  }
+}
+
+fn coerce_filter_map(fmap: Hash(String, Array(RawCondition)), schema: Schema?): Hash(String, Array(TypedCondition)) | ServiceError {
+  out = Hash(String, Array(TypedCondition)).new()
+  for field in fmap.keys() {
+    target_kind: FieldType = :str
+    is_array_field = false
+    if sc = schema {
+      if fd = sc.find_field(field) {
+        if fd.kind == :array {
+          is_array_field = true
+          target_kind = fd.element_type ?? :str
+        } else {
+          target_kind = fd.kind
+        }
+      }
+    }
+    raws = fmap.get(field) ?? []
+    tlist: Array(TypedCondition) = []
+    for rc in raws {
+      if rc.op == :exists_op {
+        switch coerce_scalar(rc.raw, :bool) {
+          case e: ServiceError { return e }
+          case b: Bool { tlist.push(TypedCondition { op: :exists_op, val: b }) }
+          else { }
+        }
+      } else if rc.op == :regex_op {
+        if rc.raw.size > 1024 {
+          return ServiceError.bad_request("$regex pattern exceeds 1024-byte limit")
+        }
+        if re = regex.Regex.compile(rc.raw, match_limit: 10000, depth_limit: 1000, heap_limit: 1048576) {
+          re.close()
+          tlist.push(TypedCondition { op: :regex_op, val: rc.raw })
+        } else e {
+          return ServiceError.bad_request("invalid $regex pattern: ${e.message}")
+        }
+      } else if rc.op == :contains_op {
+        if is_array_field {
+          switch coerce_scalar(rc.raw, target_kind) {
+            case e: ServiceError { return e }
+            case v: Bool { tlist.push(TypedCondition { op: :contains_op, val: v }) }
+            case v: Int { tlist.push(TypedCondition { op: :contains_op, val: v }) }
+            case v: Float64 { tlist.push(TypedCondition { op: :contains_op, val: v }) }
+            case v: String { tlist.push(TypedCondition { op: :contains_op, val: v }) }
+            case v: time.Time { tlist.push(TypedCondition { op: :contains_op, val: v }) }
+            else { }
+          }
+        } else {
+          tlist.push(TypedCondition { op: :contains_op, val: rc.raw })
+        }
+      } else if rc.op == :in_op || rc.op == :nin {
+        vals: Array(AnyData) = []
+        for part in rc.raw.split(",") {
+          switch coerce_scalar(part, target_kind) {
+            case e: ServiceError { return e }
+            case v: Bool { vals.push(v) }
+            case v: Int { vals.push(v) }
+            case v: Float64 { vals.push(v) }
+            case v: String { vals.push(v) }
+            case v: time.Time { vals.push(v) }
+            else { }
+          }
+        }
+        tlist.push(TypedCondition { op: rc.op, val: vals })
+      } else {
+        switch coerce_scalar(rc.raw, target_kind) {
+          case e: ServiceError { return e }
+          case v: Bool { tlist.push(TypedCondition { op: rc.op, val: v }) }
+          case v: Int { tlist.push(TypedCondition { op: rc.op, val: v }) }
+          case v: Float64 { tlist.push(TypedCondition { op: rc.op, val: v }) }
+          case v: String { tlist.push(TypedCondition { op: rc.op, val: v }) }
+          case v: time.Time { tlist.push(TypedCondition { op: rc.op, val: v }) }
+          else { }
+        }
+      }
+    }
+    out[field] = tlist
+  }
+  out
 }

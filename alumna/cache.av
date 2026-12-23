@@ -1,8 +1,97 @@
-// Store-neutral `Cache` handle (`const class`) and bounded in-memory `MemoryCache`.
+// Store-neutral `Cache` handle (`const class`), structured cache key helpers,
+// and bounded in-memory `MemoryCache`.
 
 import alumna.error { StoreError }
 import std.sync
 import std.time
+
+pub enum CacheKeyKind {
+  get
+  find
+  fgen
+  other
+}
+
+pub struct ParsedCacheKey {
+  pub kind: CacheKeyKind
+  pub path: String
+  pub tail: String
+  pub gen: String
+  pub key: String
+}
+
+pub fn cache_get_key(path: String, id: String): String {
+  "alumna:get:${path.size}:${path}:${id}"
+}
+
+pub fn cache_fgen_key(path: String): String {
+  "alumna:fgen:${path}"
+}
+
+pub fn cache_find_key(gen: Int, path: String, fp: String): String {
+  "alumna:find:${gen}:${path.size}:${path}:${fp}"
+}
+
+fn is_ascii_digits(s: String): Bool {
+  if s.size == 0 {
+    return false
+  }
+  for b in s.bytes {
+    if b < 48 || b > 57 {
+      return false
+    }
+  }
+  true
+}
+
+struct LenPrefixedPath {
+  pub path: String
+  pub tail: String
+}
+
+fn parse_len_prefixed_path(s: String, start: Int): LenPrefixedPath? {
+  colon = s.find(":", start) ?? return nil
+  len_str = s[start..colon]
+  if !is_ascii_digits(len_str) {
+    return nil
+  }
+  plen = len_str.to_i() ?? return nil
+  rem = s.size - colon - 1
+  if plen <= 0 || plen >= rem {
+    return nil
+  }
+  delim = colon + 1 + plen
+  if s[delim] != 58 {
+    return nil
+  }
+  LenPrefixedPath {
+    path: s[(colon + 1)..delim],
+    tail: s[(delim + 1)..s.size],
+  }
+}
+
+pub fn parse_cache_key(key: String): ParsedCacheKey {
+  if key.starts_with("alumna:get:") {
+    if lp = parse_len_prefixed_path(key, 11) {
+      return ParsedCacheKey { kind: :get, path: lp.path, tail: lp.tail, gen: "", key: key }
+    }
+  } else if key.starts_with("alumna:fgen:") {
+    p = key[12..]
+    if p.size > 0 {
+      return ParsedCacheKey { kind: :fgen, path: p, tail: "", gen: "", key: key }
+    }
+  } else if key.starts_with("alumna:find:") {
+    if after_gen = key.find(":", 12) {
+      gen_str = key[12..after_gen]
+      if is_ascii_digits(gen_str) {
+        if lp = parse_len_prefixed_path(key, after_gen + 1) {
+          return ParsedCacheKey { kind: :find, path: lp.path, tail: lp.tail, gen: gen_str, key: key }
+        }
+      }
+    }
+  }
+  ParsedCacheKey { kind: :other, path: "", tail: "", gen: "", key: key }
+}
 
 pub const class Cache {
   pub get_fn: fn(String): Bytes? | StoreError

@@ -1,5 +1,24 @@
 # Alumna for Avant Changelog
 
+## 0.4.0 - 2026-12-22
+
+### Added
+
+* **Binary MessagePack & adaptive LZ4 caching (`alumna/rules.av`, `alumna/msgpack.av`, `alumna/app.av`):** added `CacheFormat` (`:json` default, `:msgpack`) and `compress_above: Int = 0` to `alumna.cache(...)` and `ServiceConfig.cache(...)`. Payloads at or above `compress_above` are compressed with raw `std.lz4` whenever compression shrinks the entry, with a 64 MiB decompression cap and automatic eviction on corrupt or mismatched frames. Added `msgpack.decode_records`.
+* **Structured cache key parsing (`alumna/cache.av`):** added `CacheKeyKind`, `ParsedCacheKey`, and `parse_cache_key` for deterministic, length-prefixed service cache key parsing by external cache adapters (such as Redis Cluster hash-tagging).
+* **Extended query operators (`alumna/query.av`, `alumna/service.av`, `alumna/sqlite.av`):** added `$regex`, `$exists`, `$contains`, and `$or` with full parity across `MemoryService` and `SqliteService` plus safe regex length validation and order-invariant query fingerprinting.
+* **Conditional atomic updates (`alumna/service.av`, `alumna/sqlite.av`):** added `Service.patch_where` / `patch_where_fn` for optimistic concurrency and precondition-guarded patches across adapters.
+* **Context query ergonomics (`alumna/context.av`):** added `Context(query_entries:)` constructor support and `Context.with_query(...)`.
+* **CI workflow (`.github/workflows/ci.yml`):** added GitHub Actions CI running format checks, example type-checks, unit tests with coverage, and full API/E2E tests on every push and PR to `master`.
+
+### Performance
+
+* **Redis cache format comparison (`alumna-redis`, 1,000 `:get` keys + 200 50-record `:find` pages, median of 3 rounds):** `format: :msgpack, compress_above: 256` reduces Redis dataset RAM by **76.2% (4.20×)** (`3.65 MiB` → `0.87 MiB`) and improves 50-record `:find` cache hit throughput by **+26.7%** (`1,983` → `2,512 ops/s`) over `:json`.
+
+### Changed
+
+* Updated `alumna/rules.av` to emit `Retry-After` on `429 Too Many Requests`, returned plain JSON objects for singleton `app.action(..., on: :find)` endpoints, and adopted Avant v0.86.0 `Buf.push_i32_le` for LZ4 cache headers.
+
 ## 0.3.0 - 2026-12-20
 
 ### Added

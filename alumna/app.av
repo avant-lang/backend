@@ -103,13 +103,19 @@ pub class ServiceConfig {
   pub fn cache(
     store: Cache,
     ttl: time.Duration = time.Duration.seconds(30),
-    skip_providers: Array(Provider) = [:internal]
+    skip_providers: Array(Provider) = [:internal],
+    format: alumna.rules.CacheFormat = :json,
+    compress_above: Int = 0
   ): ServiceConfig {
     if !ttl.is_positive() {
       self.build_errors.push("service '${self.path}': cache ttl must be positive")
       return self
     }
-    crule = alumna.rules.cache(store, ttl: ttl, skip_providers: skip_providers)
+    if compress_above < 0 {
+      self.build_errors.push("service '${self.path}': cache compress_above must be >= 0")
+      return self
+    }
+    crule = alumna.rules.cache(store, ttl: ttl, skip_providers: skip_providers, format: format, compress_above: compress_above)
     _ = self.rules.before(crule, on: :read)
     _ = self.rules.after(crule, on: :all)
     self

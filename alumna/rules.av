@@ -1,16 +1,18 @@
 // Built-in rules & auth stores: validate, timestamp, cors, logger, rate_limit,
 // cache, Session (cookie sessions), and HS256 JWT.
 
-import alumna.cache { Cache }
+import alumna.cache { Cache, cache_fgen_key, cache_find_key, cache_get_key }
 import alumna.context { Context, Cookie, Provider, Result, SameSite, ascii_lower }
 import alumna.error { ServiceError, StoreError }
 import alumna.json_codec
+import alumna.msgpack
 import alumna.engine { Rule }
 import alumna.schema { Method, Schema }
 import alumna.types { AnyData, Record, dig_int, dig_str, empty_record }
 import std.base64
 import std.crypto
 import std.hex
+import std.lz4
 import std.random
 import std.sync
 import std.time
@@ -329,9 +331,120 @@ pub fn rate_limit(
 
 // ---- 6. Cache Rule ----
 
-fn cache_get_key(path: String, id: String): String { "alumna:get:${path.size}:${path}:${id}" }
-fn cache_fgen_key(path: String): String { "alumna:fgen:${path}" }
-fn cache_find_key(gen: Int, path: String, fp: String): String { "alumna:find:${gen}:${path.size}:${path}:${fp}" }
+pub enum CacheFormat {
+  json
+  msgpack
+}
+
+const cache_flag_raw = 0
+const cache_flag_lz4 = 1
+const cache_max_decompressed_bytes = 67108864
+
+fn cache_wrap(raw: Bytes, compress_above: Int): Bytes {
+  if compress_above <= 0 {
+    return raw
+  }
+  if raw.size >= compress_above && raw.size <= cache_max_decompressed_bytes {
+    if comp = lz4.compress_block(raw) {
+      if comp.size + 5 < raw.size {
+        out = Buf.new(5 + comp.size)
+        out.push_byte(cache_flag_lz4)
+        out.push_i32_le(raw.size)
+        out.push_bytes(comp)
+        return out.to_bytes()
+      }
+    } else _ { }
+  }
+  out = Buf.new(1 + raw.size)
+  out.push_byte(cache_flag_raw)
+  out.push_bytes(raw)
+  out.to_bytes()
+}
+
+fn cache_unwrap(stored: Bytes, compress_above: Int): Bytes? {
+  if compress_above <= 0 {
+    return stored
+  }
+  if stored.size == 0 {
+    return nil
+  }
+  flag = stored[0]
+  if flag == cache_flag_raw {
+    return stored.slice(1, stored.size)
+  }
+  if flag == cache_flag_lz4 {
+    if stored.size < 6 {
+      return nil
+    }
+    orig_len = stored.read_u32_le(1)
+    if orig_len <= 0 || orig_len > cache_max_decompressed_bytes {
+      return nil
+    }
+    payload = stored.slice(5, stored.size)
+    out = lz4.decompress_block(payload, orig_len) else _ { return nil }
+    if out.size != orig_len {
+      return nil
+    }
+    return out
+  }
+  nil
+}
+
+fn cache_encode_record(rec: Record, format: CacheFormat, compress_above: Int): Bytes? {
+  raw = switch format {
+    case json {
+      s = json_codec.encode_record(rec) else _ { return nil }
+      s.bytes
+    }
+    case msgpack {
+      msgpack.encode_record(rec) else _ { return nil }
+    }
+  }
+  cache_wrap(raw, compress_above)
+}
+
+fn cache_decode_record(stored: Bytes, format: CacheFormat, compress_above: Int): Record? {
+  raw = cache_unwrap(stored, compress_above) ?? return nil
+  switch format {
+    case json {
+      txt = String.from_utf8(raw) ?? return nil
+      rec = json_codec.decode_record(txt) else _ { return nil }
+      rec
+    }
+    case msgpack {
+      rec = msgpack.decode_record(raw) else _ { return nil }
+      rec
+    }
+  }
+}
+
+fn cache_encode_records(list: Array(Record), format: CacheFormat, compress_above: Int): Bytes? {
+  raw = switch format {
+    case json {
+      s = json_codec.encode_records(list) else _ { return nil }
+      s.bytes
+    }
+    case msgpack {
+      msgpack.encode_records(list) else _ { return nil }
+    }
+  }
+  cache_wrap(raw, compress_above)
+}
+
+fn cache_decode_records(stored: Bytes, format: CacheFormat, compress_above: Int): Array(Record)? {
+  raw = cache_unwrap(stored, compress_above) ?? return nil
+  switch format {
+    case json {
+      txt = String.from_utf8(raw) ?? return nil
+      recs = json_codec.decode_records(txt) else _ { return nil }
+      recs
+    }
+    case msgpack {
+      recs = msgpack.decode_records(raw) else _ { return nil }
+      recs
+    }
+  }
+}
 
 fn read_fgen(c: Cache, path: String): Int | StoreError {
   switch c.get(cache_fgen_key(path)) {
@@ -349,10 +462,15 @@ fn read_fgen(c: Cache, path: String): Int | StoreError {
 pub fn cache(
   store: Cache,
   ttl: time.Duration = time.Duration.seconds(30),
-  skip_providers: Array(Provider) = [:internal]
+  skip_providers: Array(Provider) = [:internal],
+  format: CacheFormat = :json,
+  compress_above: Int = 0
 ): Rule {
   if !ttl.is_positive() {
     panic("alumna.cache: ttl must be positive")
+  }
+  if compress_above < 0 {
+    panic("alumna.cache: compress_above must be >= 0")
   }
   skips: Array(Provider) = []
   for p in skip_providers { skips.push(p) }
@@ -370,14 +488,10 @@ pub fn cache(
           switch store.get(gk) {
             case StoreError { return ServiceError.internal("cache store error") }
             case bs: Bytes {
-              if txt = String.from_utf8(bs) {
-                if rec = json_codec.decode_record(txt) {
-                  ctx.cache_hit = true
-                  ctx.set_record(rec)
-                  return nil
-                } else _ {
-                  _ = store.delete(gk)
-                }
+              if rec = cache_decode_record(bs, format, compress_above) {
+                ctx.cache_hit = true
+                ctx.set_record(rec)
+                return nil
               } else {
                 _ = store.delete(gk)
               }
@@ -399,14 +513,10 @@ pub fn cache(
         switch store.get(fk) {
           case StoreError { return ServiceError.internal("cache store error") }
           case bs: Bytes {
-            if txt = String.from_utf8(bs) {
-              if list = json_codec.decode_records(txt) {
-                ctx.cache_hit = true
-                ctx.set_records(list)
-                return nil
-              } else _ {
-                _ = store.delete(fk)
-              }
+            if list = cache_decode_records(bs, format, compress_above) {
+              ctx.cache_hit = true
+              ctx.set_records(list)
+              return nil
             } else {
               _ = store.delete(fk)
             }
@@ -438,12 +548,12 @@ pub fn cache(
           case one (rec) {
             rid = if ctx.method == :create { dig_str(rec, "id") ?? "" } else { ctx.id ?? (dig_str(rec, "id") ?? "") }
             if rid.size > 0 {
-              if enc = json_codec.encode_record(rec) {
-                switch store.set(cache_get_key(ctx.path, rid), enc.bytes, ttl) {
+              if enc = cache_encode_record(rec, format, compress_above) {
+                switch store.set(cache_get_key(ctx.path, rid), enc, ttl) {
                   case StoreError { return ServiceError.internal("cache store error") }
                   else { }
                 }
-              } else _ {
+              } else {
                 switch store.delete(cache_get_key(ctx.path, rid)) {
                   case StoreError { return ServiceError.internal("cache store error") }
                   else { }
@@ -465,12 +575,12 @@ pub fn cache(
       switch ctx.result {
         case one (rec) {
           if id = ctx.id {
-            if enc = json_codec.encode_record(rec) {
-              switch store.set_nx(cache_get_key(ctx.path, id), enc.bytes, ttl) {
+            if enc = cache_encode_record(rec, format, compress_above) {
+              switch store.set_nx(cache_get_key(ctx.path, id), enc, ttl) {
                 case StoreError { return ServiceError.internal("cache store error") }
                 else { }
               }
-            } else _ { }
+            }
           }
         }
         else { }
@@ -489,12 +599,12 @@ pub fn cache(
               return nil
             }
             fk = cache_find_key(obs_gen, ctx.path, q.fingerprint())
-            if enc = json_codec.encode_records(list) {
-              switch store.set_nx(fk, enc.bytes, ttl) {
+            if enc = cache_encode_records(list, format, compress_above) {
+              switch store.set_nx(fk, enc, ttl) {
                 case StoreError { return ServiceError.internal("cache store error") }
                 else { }
               }
-            } else _ { }
+            }
           }
         }
         else { }

@@ -1,0 +1,273 @@
+// Unit tests for structured Cache keys, extended query operators
+// ($regex, $exists, $contains, $or), Service.patch_where, and Context query convenience.
+
+import alumna { AnyData, App, AppClient, BuildError, Cache, CacheFormat, CodecError, Context, MemoryService, Query, Record, Schema, Service, ServiceError, SqliteService, TypedCondition, dig_int, dig_str, parse_cache_key }
+import alumna.cache { cache_fgen_key, cache_find_key, cache_get_key }
+import alumna.msgpack
+import std.fs
+import std.testing
+import std.time
+
+fn main: Int {
+  t = std.testing.Test.new()
+
+  t.test("parse_cache_key parses get, find, fgen, and other keys", () {
+    gk = cache_get_key("/api/users", "42")
+    pg = parse_cache_key(gk)
+    t.check(pg.kind == :get && pg.path == "/api/users" && pg.tail == "42" && pg.key == gk, "parse get key")
+
+    fk = cache_find_key(7, "/api/users", "deadbeef")
+    pf = parse_cache_key(fk)
+    t.check(pf.kind == :find && pf.path == "/api/users" && pf.gen == "7" && pf.tail == "deadbeef" && pf.key == fk, "parse find key")
+
+    fgk = cache_fgen_key("/api/users")
+    pfg = parse_cache_key(fgk)
+    t.check(pfg.kind == :fgen && pfg.path == "/api/users" && pfg.key == fgk, "parse fgen key")
+
+    po = parse_cache_key("custom:key")
+    t.check(po.kind == :other && po.path == "" && po.key == "custom:key", "parse other key")
+
+    // Audit regression tests: overflow length, missing trailing ':', non-digit gen
+    t.check(parse_cache_key("alumna:get:9223372036854775807:a:1").kind == :other, "overflow length -> :other")
+    t.check(parse_cache_key("alumna:get:5:hello").kind == :other, "missing trailing colon -> :other")
+    t.check(parse_cache_key("alumna:get:3:fooBAR").kind == :other, "wrong delimiter -> :other")
+    t.check(parse_cache_key("alumna:find:bogus:3:foo:fp").kind == :other, "non-digit gen -> :other")
+    t.check(parse_cache_key("alumna:get:999:short").kind == :other, "truncated key -> :other")
+    nil
+  })
+
+  t.test("Context query_entries and with_query convenience", () {
+    c1 = Context.new("/items", :find, query_entries: [("name[$contains]", "ad"), ("$limit", "5")])
+    q1 = c1.query()
+    t.check_eq(q1.limit ?? -1, 5, "query_entries populated limit")
+    t.check(q1.filters.has("name"), "query_entries populated name filter")
+
+    _ = c1.with_query([("status", "active")])
+    q2 = c1.query()
+    t.check(q2.limit.is_nil() && q2.filters.has("status") && !q2.filters.has("name"), "with_query replaces params and invalidates cache")
+    nil
+  })
+
+  t.test("Query $regex, $exists, $contains, $or on MemoryService and SqliteService", () {
+    schema = Schema.new().str("name").int("score").str("tag", required: false)
+
+    // Invalid regex and oversized regex (> 1024 bytes) rejected cleanly
+    q_bad_re = Query.parse([("name[$regex]", "[unclosed")])
+    if _ = q_bad_re.typed_filters(schema) { t.fail("bad regex") } else _ { t.check(true, "invalid $regex rejected") }
+    big_pat = Buf.new(1100)
+    for _i in 0..1030 { big_pat.push_byte(97) }
+    q_big_re = Query.parse([("name[$regex]", big_pat.to_s())])
+    if _ = q_big_re.typed_filters(schema) { t.fail("oversized regex") } else _ { t.check(true, "oversized $regex > 1024 rejected") }
+
+    // Sparse $or indices normalize to identical fingerprint
+    fp_dense = Query.parse([("$or[0][name]", "Ada")]).fingerprint()
+    fp_sparse = Query.parse([("$or[5][name]", "Ada")]).fingerprint()
+    t.check_eq(fp_dense, fp_sparse, "sparse $or index matches dense fingerprint")
+
+    // Service.with_* preserves patch_where_fn
+    wrapped = MemoryService.new(schema: schema).to_service().with_get((ctx: Context): Record? | ServiceError {
+      _ = ctx
+      nil
+    })
+    t.check(!wrapped.patch_where_fn.is_nil(), "with_get preserves patch_where_fn")
+
+    // Typed Array(Int) $contains coercion
+    arr_schema = Schema.new().array_of("nums", :int)
+    arr_svc = MemoryService.new(schema: arr_schema).to_service()
+    nums1: Array(AnyData) = [10, 20]
+    nums2: Array(AnyData) = [30, 40]
+    _ = (arr_svc.create_fn)(Context.new("/nums", :create, data: ["nums": nums1])) else e { panic(e.message()) }
+    _ = (arr_svc.create_fn)(Context.new("/nums", :create, data: ["nums": nums2])) else e { panic(e.message()) }
+    arr_hits = (arr_svc.find_fn)(Context.new("/nums", :find, query_entries: [("nums[$contains]", "20")])) else e { panic(e.message()) }
+    t.check_eq(arr_hits.size, 1, "typed Array(Int) $contains=20 matched 1 record")
+
+    // Invalid $or key rejected cleanly
+    q_bad_or = Query.parse([("$or[bad][name]", "a")])
+    t.check(!q_bad_or.parse_error.is_nil(), "invalid $or index rejected")
+
+    // Different $or queries produce different fingerprints
+    fp1 = Query.parse([("$or[0][name]", "Ada")]).fingerprint()
+    fp2 = Query.parse([("$or[0][name]", "Bob")]).fingerprint()
+    t.check(fp1 != fp2, "$or affects query fingerprint")
+
+    // Test both MemoryService and SqliteService
+    tmp_db = "/tmp/alumna_ext_query_test.sqlite"
+    _ = fs.delete(tmp_db)
+    mem_svc = MemoryService.new(schema: schema).to_service()
+    sql_svc = SqliteService.open(tmp_db, "items", schema: schema) else e { panic(e.message()) }
+    sql_service = sql_svc.to_service()
+    defer {
+      sql_service.close()
+      _ = fs.delete(tmp_db)
+    }
+
+    svcs = [mem_svc, sql_service]
+    for svc in svcs {
+      r1: Record = ["name": "Ada Lovelace", "score": 95, "tag": "math"]
+      r2: Record = ["name": "Alan Turing", "score": 88]
+      r3: Record = ["name": "Grace Hopper", "score": 70, "tag": "compilers"]
+      c1 = (svc.create_fn)(Context.new("/items", :create, data: r1)) else e { panic(e.message()) }
+      _ = (svc.create_fn)(Context.new("/items", :create, data: r2)) else e { panic(e.message()) }
+      _ = (svc.create_fn)(Context.new("/items", :create, data: r3)) else e { panic(e.message()) }
+
+      // $regex
+      re_res = (svc.find_fn)(Context.new("/items", :find, query_entries: [("name[$regex]", "^A.*")])) else e { panic(e.message()) }
+      t.check_eq(re_res.size, 2, "$regex ^A.* matched 2 records")
+
+      // $contains
+      ct_res = (svc.find_fn)(Context.new("/items", :find, query_entries: [("name[$contains]", "Hopper")])) else e { panic(e.message()) }
+      t.check_eq(ct_res.size, 1, "$contains Hopper matched 1 record")
+
+      // $exists=true and $exists=false
+      ex_t = (svc.find_fn)(Context.new("/items", :find, query_entries: [("tag[$exists]", "true")])) else e { panic(e.message()) }
+      t.check_eq(ex_t.size, 2, "$exists=true matched 2 records with tag")
+      ex_f = (svc.find_fn)(Context.new("/items", :find, query_entries: [("tag[$exists]", "false")])) else e { panic(e.message()) }
+      t.check_eq(ex_f.size, 1, "$exists=false matched 1 record without tag")
+
+      // $or: name == "Grace Hopper" OR score >= 95
+      or_res = (svc.find_fn)(Context.new("/items", :find, query_entries: [
+        ("$or[0][name]", "Grace Hopper"),
+        ("$or[1][score][$gte]", "95")
+      ])) else e { panic(e.message()) }
+      t.check_eq(or_res.size, 2, "$or matched 2 records")
+
+      // Service.patch_where (conditional atomic patch)
+      id1 = switch c1.get("id") { case s: String { s } else { "" } }
+      wrong_cond = Hash(String, Array(TypedCondition)).new()
+      wrong_cond["score"] = [TypedCondition { op: :eq, val: 999 }]
+      miss = svc.patch_where(Context.new("/items", :patch, id: id1, data: ["score": 100]), wrong_cond) else e { panic(e.message()) }
+      t.check(miss.is_nil(), "patch_where returns nil when precondition fails")
+
+      right_cond = Hash(String, Array(TypedCondition)).new()
+      right_cond["score"] = [TypedCondition { op: :eq, val: 95 }]
+      hit = svc.patch_where(Context.new("/items", :patch, id: id1, data: ["score": 100]), right_cond) else e { panic(e.message()) }
+      t.check(!hit.is_nil(), "patch_where patches atomically when precondition matches")
+    }
+
+    // Service without patch_where returns 405
+    act = Service.action(on: :find)
+    empty_cond = Hash(String, Array(TypedCondition)).new()
+    switch act.patch_where(Context.new("/act", :patch, id: "1"), empty_cond) {
+      case e: ServiceError { t.check_eq(e.status, 405, "unsupported patch_where returns 405") }
+      else { t.fail("expected 405") }
+    }
+    nil
+  })
+
+  t.test("cache rule supports :msgpack format and adaptive LZ4 compress_above", () {
+    sc = Schema.new().str("title").str("body").int("views")
+
+    // 1. MessagePack without compression (compress_above: 0)
+    c_mp = Cache.memory()
+    app_mp = App.new().memory("/posts", schema: sc) (s) {
+      s.cache(c_mp, ttl: time.Duration.seconds(30), format: :msgpack)
+    }
+    compiled_mp = app_mp.compile() else e { panic(e.message()) }
+    cli_mp = AppClient.new(compiled_mp)
+    r1 = cli_mp.post("/posts", ["title": "Hello", "body": "World", "views": 42])
+    t.check_eq(r1.status(), 201, "msgpack create 201")
+    rec1 = r1.json_record() else e { panic(e.message()) }
+    id1 = dig_str(rec1, "id") ?? ""
+    // Stored bytes must be valid MessagePack (not JSON starting with '{')
+    stored1 = switch c_mp.get(cache_get_key("/posts", id1)) {
+      case bs: Bytes { bs }
+      else { panic("expected cached get entry") }
+    }
+    t.check(stored1.size > 0 && stored1[0] != 123, "msgpack cache entry is binary, not JSON")
+    // Cache hit on :get
+    g1 = cli_mp.get("/posts/${id1}")
+    t.check_eq(g1.status(), 200, "msgpack cached get 200")
+    grec1 = g1.json_record() else e { panic(e.message()) }
+    t.check_eq(dig_int(grec1, "views") ?? 0, 42, "msgpack cached get preserves Int")
+    // Cache miss -> populate -> hit on :find
+    f1 = cli_mp.get("/posts")
+    t.check_eq(f1.status(), 200, "msgpack find populate 200")
+    f2 = cli_mp.get("/posts")
+    t.check_eq(f2.status(), 200, "msgpack find cache hit 200")
+    flist = f2.json_records() else e { panic(e.message()) }
+    t.check_eq(flist.size, 1, "msgpack find cache hit returns 1 record")
+
+    // 2. MessagePack + adaptive LZ4 (compress_above: 256)
+    c_lz4 = Cache.memory()
+    app_lz4 = App.new().memory("/articles", schema: sc) (s) {
+      s.cache(c_lz4, ttl: time.Duration.seconds(30), format: :msgpack, compress_above: 256)
+    }
+    compiled_lz4 = app_lz4.compile() else e { panic(e.message()) }
+    cli_lz4 = AppClient.new(compiled_lz4)
+
+    // Small record (< 256 bytes) -> stored with 0x00 raw header
+    rs = cli_lz4.post("/articles", ["title": "Short", "body": "Tiny", "views": 1])
+    t.check_eq(rs.status(), 201, "lz4 small create 201")
+    rs_rec = rs.json_record() else e { panic(e.message()) }
+    ids = dig_str(rs_rec, "id") ?? ""
+    raw_small = switch c_lz4.get(cache_get_key("/articles", ids)) {
+      case bs: Bytes { bs }
+      else { panic("expected small cached entry") }
+    }
+    t.check_eq(raw_small[0], 0, "small payload below threshold uses raw 0x00 header")
+    gs = cli_lz4.get("/articles/${ids}")
+    t.check_eq(gs.status(), 200, "lz4 small get hit 200")
+
+    // Large repetitive record (>= 256 bytes) -> stored with 0x01 LZ4 header and smaller than raw
+    long_body = "Alumna Backend cache payload with repeated fields and structure. ".repeat(16)
+    rl = cli_lz4.post("/articles", ["title": "Long", "body": long_body, "views": 99])
+    t.check_eq(rl.status(), 201, "lz4 large create 201")
+    rl_rec = rl.json_record() else e { panic(e.message()) }
+    idl = dig_str(rl_rec, "id") ?? ""
+    raw_large = switch c_lz4.get(cache_get_key("/articles", idl)) {
+      case bs: Bytes { bs }
+      else { panic("expected large cached entry") }
+    }
+    t.check_eq(raw_large[0], 1, "large repetitive payload uses LZ4 0x01 header")
+    t.check(raw_large.size < long_body.size, "LZ4 compressed entry is smaller than raw body")
+    gl = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl.status(), 200, "lz4 large get hit 200")
+    glrec = gl.json_record() else e { panic(e.message()) }
+    t.check_eq(dig_str(glrec, "body") ?? "", long_body, "lz4 large get roundtrips exact body")
+
+    // Multi-record :find page with LZ4
+    fl1 = cli_lz4.get("/articles")
+    t.check_eq(fl1.status(), 200, "lz4 find populate 200")
+    fl2 = cli_lz4.get("/articles")
+    t.check_eq(fl2.status(), 200, "lz4 find hit 200")
+    fl2_recs = fl2.json_records() else e { panic(e.message()) }
+    t.check_eq(fl2_recs.size, 2, "lz4 find hit returns 2 records")
+
+    // Corrupt LZ4 / unknown flag frame -> treated as cache miss, evicted, falls through to service
+    bad_buf = Buf.new(6)
+    bad_buf.push_byte(1)
+    bad_buf.push_byte(244)
+    bad_buf.push_byte(1)
+    bad_buf.push_byte(0)
+    bad_buf.push_byte(0)
+    bad_buf.push_byte(255)
+    _ = c_lz4.set(cache_get_key("/articles", idl), bad_buf.to_bytes(), time.Duration.seconds(30))
+    gl_corrupt = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl_corrupt.status(), 200, "corrupt LZ4 cache entry evicts and falls back to service")
+
+    bad_flag = Buf.new(2)
+    bad_flag.push_byte(99)
+    bad_flag.push_byte(0)
+    _ = c_lz4.set(cache_get_key("/articles", idl), bad_flag.to_bytes(), time.Duration.seconds(30))
+    gl_flag = cli_lz4.get("/articles/${idl}")
+    t.check_eq(gl_flag.status(), 200, "unknown flag cache entry evicts and falls back to service")
+
+    // Negative compress_above produces BuildError on ServiceConfig.cache
+    bad_app = App.new().memory("/bad", schema: sc) (s) {
+      s.cache(c_lz4, compress_above: -1)
+    }
+    switch bad_app.compile() {
+      case BuildError { t.check(true, "negative compress_above returns BuildError") }
+      else { t.fail("expected BuildError for negative compress_above") }
+    }
+
+    // Direct msgpack.decode_records error paths
+    switch msgpack.decode_records("not-an-array".bytes) {
+      case CodecError { t.check(true, "decode_records rejects non-array") }
+      else { t.fail("expected CodecError") }
+    }
+    nil
+  })
+
+  t.finish()
+}
